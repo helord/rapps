@@ -1,5 +1,5 @@
-//! Column widths kept between runs: one line in %APPDATA%\rapps\columns.txt, a number per column
-//! or `-` for automatic.
+//! Kept between runs in %APPDATA%\rapps: column widths in columns.txt (one line, a number per
+//! column or `-` for automatic) and the place of jadx-gui in jadx.txt, if the user chose one.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,27 @@ pub fn save(path: &Path, w: &Widths) -> std::io::Result<()> {
     }
     let line: Vec<String> = w.iter().map(|w| w.map_or("-".to_string(), |w| format!("{w:.1}"))).collect();
     std::fs::write(path, line.join(" ") + "\n")
+}
+
+pub fn load_jadx(path: &Path) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// `None` goes back to searching for it.
+pub fn save_jadx(path: &Path, jadx: Option<&Path>) -> std::io::Result<()> {
+    let Some(jadx) = jadx else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    let text = jadx.to_str().ok_or_else(|| std::io::Error::other("경로에 저장할 수 없는 문자가 있습니다."))?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(path, format!("{text}\n"))
 }
 
 #[cfg(test)]

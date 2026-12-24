@@ -5,6 +5,7 @@
 use crate::adb::{self, App};
 use crate::export::{self, Request};
 use std::io;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -125,9 +126,19 @@ pub fn open_console(serial: &str, title: &str, remote: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// jadx-gui on PATH or installed with winget.
-pub fn find_jadx() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+/// The jadx-gui the user chose while it is there, else one next to this program, on PATH, or
+/// installed with winget.
+pub fn find_jadx(chosen: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = chosen.filter(|p| p.is_file()) {
+        return Some(p.to_path_buf());
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        dirs.extend([d.join("jadx"), d.join(r"jadx\bin"), d]);
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
     if let Some(d) = std::env::var_os("LOCALAPPDATA") {
         let all = std::fs::read_dir(PathBuf::from(d).join(r"Microsoft\WinGet\Packages"));
         dirs.extend(all.into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("Skylot.jadx")).map(|e| e.path()));
@@ -138,20 +149,81 @@ pub fn find_jadx() -> Option<PathBuf> {
     })
 }
 
-fn is_jadx(p: &Path) -> bool {
+pub fn is_jadx(p: &Path) -> bool {
     let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     n.starts_with("jadx-gui") && (n.ends_with(".exe") || n.ends_with(".bat"))
 }
 
-/// Copies the app's APKs to the PC and opens them in jadx-gui. A copy of the same installation is
-/// used again.
-pub fn decompile(r: &Request, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<String> {
-    let jadx = find_jadx().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "jadx-gui를 찾지 못했습니다. jadx를 설치하거나 jadx-gui가 있는 폴더를 PATH에 추가해 주세요."))?;
-    let files = local_copy(r, &std::env::temp_dir().join("rapps-decompile"), cancel, step)?;
+/// The version in a name like `jadx-gui-1.5.5.exe`.
+fn version_in(name: &str) -> Option<[u32; 3]> {
+    let s = name.strip_prefix("jadx-gui-")?;
+    let v: Vec<u32> = s.split(|c: char| !c.is_ascii_digit()).map_while(|n| n.parse().ok()).take(3).collect();
+    v.try_into().ok()
+}
+
+/// Taken from the name of the program or of the jar that belongs to it.
+fn jadx_version(jadx: &Path) -> Option<[u32; 3]> {
+    let name = |p: &Path| version_in(&p.file_name()?.to_string_lossy());
+    let dir = jadx.parent()?;
+    name(jadx).or_else(|| [dir.join("lib"), dir.join(r"..\lib")].iter().find_map(|d| std::fs::read_dir(d).ok()?.flatten().find_map(|e| name(&e.path()))))
+}
+
+/// Makes jadx-gui start without decoding resources (`-r`). It writes its command line into its
+/// settings, where `-r` would then hold for every later start, so it gets settings of its own,
+/// kept in `keep`: a fresh copy of the user's.
+fn without_resources(c: &mut Command, version: Option<[u32; 3]>, user: Option<&Path>, keep: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(keep)?;
+    if version.is_some_and(|v| v >= [1, 5, 4]) {
+        let copy = keep.join("jadx-no-res.json");
+        let settings = user.and_then(|p| std::fs::read(p).ok()).unwrap_or_else(|| b"{}".to_vec());
+        std::fs::write(&copy, settings)?;
+        c.arg("--config").arg(copy);
+    } else {
+        // Older ones have no --config; another settings folder also hides the user's plugins
+        c.env("JADX_CONFIG_DIR", keep.join("jadx-no-res"));
+    }
+    c.arg("-r");
+    Ok(())
+}
+
+/// Where jadx-gui keeps the user's settings.
+fn jadx_settings() -> Option<PathBuf> {
+    let dir = std::env::var_os("JADX_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"skylot\jadx\config")))?;
+    Some(dir.join("gui.json"))
+}
+
+/// Holds a folder with the copied APKs for every decompiled app.
+pub fn decompile_root() -> PathBuf {
+    std::env::temp_dir().join("rapps-decompile")
+}
+
+/// Copies the app's APKs to the PC and opens them in jadx-gui, with or without the resources. A
+/// copy of the same installation is used again. `keep` is this program's settings folder.
+pub fn decompile(r: &Request, jadx: &Path, resources: bool, keep: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<String> {
+    let files = local_copy(r, &decompile_root(), cancel, step)?;
     export::check(cancel)?;
     step("jadx 여는 중".to_string());
-    Command::new(jadx).args(&files).spawn()?;
+    let mut c = Command::new(jadx);
+    if !resources {
+        without_resources(&mut c, jadx_version(jadx), jadx_settings().as_deref(), keep)?;
+    }
+    // Only a .bat would show a console
+    c.args(&files).creation_flags(export::CREATE_NO_WINDOW).spawn()?;
     Ok(format!("jadx로 열었습니다: {}", r.package))
+}
+
+/// The folder `decompile` made for this installation of the app, if it is still there.
+pub fn copied_to(root: &Path, serial: &str, app: &App) -> Option<PathBuf> {
+    std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).find(|d| {
+        std::fs::read_to_string(d.join("source.txt")).is_ok_and(|s| {
+            let mut l = s.lines();
+            l.next() == Some(serial) && l.any(|p| p == app.path) && s.contains(&format!("\n{}\n", stem(app)))
+        })
+    })
+}
+
+fn stem(app: &App) -> String {
+    Request { kind: export::Kind::Original, serial: String::new(), package: app.package.clone(), version: app.version_code.clone() }.stem()
 }
 
 fn local_copy(r: &Request, root: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Vec<PathBuf>> {
@@ -259,6 +331,42 @@ mod tests {
     fn jadx_names() {
         assert!(is_jadx(Path::new("jadx-gui-1.5.5.exe")) && is_jadx(Path::new("jadx-gui.bat")));
         assert!(!is_jadx(Path::new("jadx.bat")) && !is_jadx(Path::new("jadx-gui")));
+        assert_eq!(version_in("jadx-gui-1.5.5.exe"), Some([1, 5, 5]));
+        assert_eq!(version_in("jadx-gui-1.5.10-all.jar"), Some([1, 5, 10]));
+        assert_eq!(version_in("jadx-gui.bat"), None);
+    }
+
+    #[test]
+    fn no_resources_leaves_the_users_settings_alone() {
+        let w = export::work_folder().unwrap();
+        let user = w.path().join("gui.json");
+        std::fs::write(&user, "{\"mine\":1}").unwrap();
+        let keep = w.path().join("rapps");
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let mut c = Command::new("x");
+        without_resources(&mut c, Some([1, 5, 4]), Some(&user), &keep).unwrap();
+        let copy = keep.join("jadx-no-res.json");
+        assert_eq!(args(&c), ["--config", copy.to_str().unwrap(), "-r"]);
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&user).unwrap());
+        for old in [Some([1, 5, 3]), None] {
+            let mut c = Command::new("x");
+            without_resources(&mut c, old, Some(&user), &keep).unwrap();
+            assert_eq!(args(&c), ["-r"]);
+            assert!(c.get_envs().any(|(k, v)| k == "JADX_CONFIG_DIR" && v.is_some()));
+        }
+    }
+
+    #[test]
+    fn finds_the_copy_of_this_installation() {
+        let w = export::work_folder().unwrap();
+        let app = App { package: "com.x".into(), system: false, disabled: false, version_code: Some("7".into()), installer: None, path: "/data/app/a/base.apk".into() };
+        let d = w.path().join("com.x-7");
+        std::fs::create_dir(&d).unwrap();
+        assert_eq!(copied_to(w.path(), "S", &app), None, "not complete");
+        std::fs::write(d.join("source.txt"), "S\ncom.x-7\n/data/app/a/base.apk\n").unwrap();
+        assert_eq!(copied_to(w.path(), "S", &app), Some(d));
+        assert_eq!(copied_to(w.path(), "T", &app), None);
+        assert_eq!(copied_to(w.path(), "S", &App { path: "/data/app/b/base.apk".into(), ..app }), None, "installed again");
     }
 
     /// Installs, copies, merges and REMOVES an app on a real phone: RAPPS_SERIAL, RAPPS_PACKAGE,

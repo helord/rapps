@@ -1,6 +1,7 @@
 //! Files of an APK whose names differ only in upper and lower case, such as res/x6.xml and
 //! res/X6.xml in apps with shortened resource names. The disks of Windows and Macs take them for
-//! one file, so APKEditor writes one over the other and the compiled app lacks resources. Here each
+//! one file. APKEditor gives them other names on Windows, but does not notice on a Mac (it compares
+//! two `java.io.File`), writes one over the other, and the compiled app lacks resources. Here each
 //! gets a file of its own, and path-map.json tells APKEditor the real names when it compiles.
 
 use serde_json::{Value, json};

@@ -3,3 +3,4 @@
 *.otf binary
 *.sh text eol=lf
 *.icns binary
+*.apk binary

@@ -28,11 +28,43 @@ fn files(dir: &Path, below: &str, out: &mut Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// `res/a.9.png` as `res/a~1.9.png`: what follows the first dot says how to compile it.
+/// `res/a.9.png` as `res/a-case1.9.png`: what follows the first dot says how to compile it. Not
+/// `a~1`, which Windows may already use as the short name of another file.
 fn numbered(name: &str, n: usize) -> String {
     let at = name.rfind('/').map_or(0, |i| i + 1);
     let dot = name[at..].find('.').map_or(name.len(), |i| at + i);
-    format!("{}~{n}{}", &name[..dot], &name[dot..])
+    format!("{}-case{n}{}", &name[..dot], &name[dot..])
+}
+
+type Zip = zip::ZipArchive<io::BufReader<std::fs::File>>;
+
+/// `None` when the APK cannot be read here. Some are damaged on purpose, and APKEditor puts up with
+/// more than this does.
+fn open(apk: &Path) -> io::Result<Option<Zip>> {
+    Ok(zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(apk)?)).ok())
+}
+
+fn read_map(src: &Path) -> io::Result<Vec<Value>> {
+    match std::fs::read(src.join("path-map.json")) {
+        Ok(b) => serde_json::from_slice(&b).map_err(other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resources of `apk` that `src` has only one file for, because their names in the app differ only
+/// in case. They cannot be separated here: the file name is the name of the resource.
+pub fn lost(apk: &Path, src: &Path) -> io::Result<Vec<String>> {
+    let Some(zip) = open(apk)? else { return Ok(Vec::new()) };
+    let map = read_map(src)?;
+    let alias: HashMap<&str, &str> = map.iter().filter_map(|m| Some((m["name"].as_str()?, m["alias"].as_str()?))).collect();
+    let packages: Vec<_> = std::fs::read_dir(src.join("resources")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for n in zip.file_names().filter(|n| !n.ends_with('/')) {
+        groups.entry(alias.get(n).unwrap_or(&n).to_lowercase()).or_default().push(n);
+    }
+    // One that is not there at all was deleted by the user
+    Ok(groups.into_iter().filter(|(file, names)| names.len() > 1 && packages.iter().any(|p| p.join(file).is_file())).flat_map(|(_, names)| names).map(str::to_string).collect())
 }
 
 /// Separates such files in `src`, decompiled from `apk`. Does nothing the second time.
@@ -47,15 +79,10 @@ pub fn separate(apk: &Path, src: &Path) -> io::Result<()> {
     // As the disk sees it: any spelling, and the one it has
     let mut disk: HashMap<String, String> = there.into_iter().map(|n| (n.to_lowercase(), n)).collect();
 
-    let map_file = src.join("path-map.json");
-    let mut map: Vec<Value> = match std::fs::read(&map_file) {
-        Ok(b) => serde_json::from_slice(&b).map_err(other)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let mut map = read_map(src)?;
     let known: HashSet<String> = map.iter().filter_map(|m| m["name"].as_str()).map(str::to_string).collect();
 
-    let mut zip = zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(apk)?)).map_err(other)?;
+    let Some(mut zip) = open(apk)? else { return Ok(()) };
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in zip.file_names().filter(|n| !n.ends_with('/')) {
         groups.entry(n.to_lowercase()).or_default().push(n.to_string());
@@ -95,7 +122,7 @@ pub fn separate(apk: &Path, src: &Path) -> io::Result<()> {
         }
     }
     if map.len() > before {
-        std::fs::write(&map_file, serde_json::to_vec_pretty(&map).map_err(other)?)?;
+        std::fs::write(src.join("path-map.json"), serde_json::to_vec_pretty(&map).map_err(other)?)?;
     }
     Ok(())
 }
@@ -149,7 +176,7 @@ mod tests {
 
     #[test]
     fn numbers_go_before_the_first_dot() {
-        assert_eq!(numbered("res/a.9.png", 1), "res/a~1.9.png");
-        assert_eq!(numbered("r.x/a", 2), "r.x/a~2");
+        assert_eq!(numbered("res/a.9.png", 1), "res/a-case1.9.png");
+        assert_eq!(numbered("r.x/a", 2), "r.x/a-case2");
     }
 }

@@ -54,6 +54,9 @@ const SECS: [f64; 3] = [1.0, 1.2, 0.4];
 const FRAME: f64 = 1.0 / 30.0;
 /// Pixels drawn at most, whatever the screen: about a stage on a full HD one
 const PIXELS: f32 = 800_000.0;
+/// How many times that for a picture at rest, which is drawn once. A Mac's screen has four pixels
+/// where others have one, and the block would look blurred beside the text.
+const REST: f32 = if cfg!(target_os = "macos") { 4.0 } else { 1.0 };
 
 /// What the picture shows.
 #[derive(Clone, Copy, PartialEq)]
@@ -129,8 +132,7 @@ impl Stage {
         let ppp = ui.ctx().pixels_per_point();
         let full = rect.size() * ppp;
         let fine = !changing && light == 0.0;
-        let most = if self.level == Level::Light && !fine { 0.4 } else { 1.0 };
-        let scale = (PIXELS * most / (full.x * full.y).max(1.0)).sqrt().min(1.0);
+        let scale = scale(self.level, fine, full);
         let size = [(full.x * scale).round().max(1.0), (full.y * scale).round().max(1.0)];
         let c = canvas.to_array().map(|v| v as f32 / 255.0);
         let k = ppp * scale;
@@ -181,6 +183,16 @@ impl Stage {
             egui::Image::new((t.id(), r.size())).corner_radius((unit * 0.29) as u8).paint_at(ui, r);
         }
     }
+}
+
+/// How much smaller than its place on the screen, `full` pixels, the picture is drawn.
+fn scale(level: Level, fine: bool, full: egui::Vec2) -> f32 {
+    let most = match level {
+        Level::Full if fine => REST,
+        Level::Light if !fine => 0.4,
+        _ => 1.0,
+    };
+    (PIXELS * most / (full.x * full.y).max(1.0)).sqrt().min(1.0)
 }
 
 /// Where a point of the block is seen, as in stage.wgsl; y down.
@@ -374,6 +386,17 @@ mod tests {
         assert_eq!(s.level, Level::Still);
         let from = t;
         assert!(play(&mut s, &ctx, &mut t, 2.0, 0.07, Pose { open: [true; 2], busy: true }) - from < 0.2, "never moves again");
+    }
+
+    #[test]
+    fn a_resting_picture_is_sharp_on_a_mac() {
+        // The stage of a window that fills the screen of a MacBook
+        let full = vec2(3176.0, 744.0);
+        let moving = scale(Level::Full, false, full);
+        assert!(moving < 0.6, "no more than on other screens while it moves: {moving}");
+        assert_eq!(scale(Level::Full, true, full), if cfg!(target_os = "macos") { 1.0 } else { moving });
+        assert_eq!(scale(Level::Still, true, full), moving, "a slow card is spared");
+        assert!(scale(Level::Light, false, full) < moving);
     }
 
     #[test]

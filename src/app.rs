@@ -92,6 +92,7 @@ enum Act {
     BuildInstall,
     Install,
     Remove,
+    Export(Kind),
     DataConsole,
     AppConsole,
 }
@@ -167,6 +168,9 @@ const MIN_COL: f32 = 48.0;
 const PAD: f32 = 10.0;
 /// Below this window width the search box gets its own line and a lone phone's panel is hidden
 const NARROW: f32 = 640.0;
+
+/// Width from which the workspace shows its groups side by side.
+const WIDE: f32 = 600.0;
 
 fn mono() -> FontId {
     FontId::monospace(13.0)
@@ -568,6 +572,10 @@ impl Rapps {
                 self.install_on = Some(serial);
                 return;
             }
+            Act::Export(kind) => {
+                self.wanted = Some(Request { kind, serial, package: app.package, version: app.version_code });
+                return;
+            }
             Act::Remove => {
                 w.ask = Some(Ask::Remove);
                 return;
@@ -619,57 +627,122 @@ impl Rapps {
         let or_gone = |text| if here { text } else { GONE };
         let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
         let p = w.projects.get(w.current);
-        let folder = p.map_or_else(|| format!("아직 없습니다. 디컴파일하면 {} 안에 만들어집니다.", self.root().display()), |p| p.dir.display().to_string());
-        let (build, install) = if p.is_some() { ("작업 폴더의 src를 APK로 묶고 서명합니다.", "묶어서 이 기기에 바로 설치합니다.") } else { ("먼저 디컴파일하세요.", "먼저 디컴파일하세요.") };
-        let rows = [
-            (Act::Decompile, "디컴파일", or_gone("코드(smali)와 리소스를 모두 풀고 jadx로 엽니다."), ready && free && here),
-            (Act::DecompileCode, "디컴파일 (-r)", or_gone("리소스는 원본 그대로 두고 코드만 풀어 폴더를 엽니다."), ready && free && here),
-            (Act::OpenFolder, "작업 폴더 열기", folder.as_str(), p.is_some()),
-            (Act::Build, "컴파일", build, p.is_some() && free),
-            (Act::BuildInstall, "컴파일 후 설치", install, p.is_some() && ready && free),
-            (Act::Install, "APK 설치", "PC의 APK를 설치하거나 덮어씁니다. 앱 데이터는 유지됩니다.", ready && free),
-            (Act::Remove, "삭제", or_gone(remove), ready && free && here),
-            (Act::DataConsole, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
-            (Act::AppConsole, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
+        let first = |text| if p.is_some() { text } else { "먼저 디컴파일하세요." };
+        type Tile<'a> = (Act, &'a str, &'a str, &'a str, bool);
+        let groups: [(&str, Vec<Tile>); 3] = [
+            (
+                "분석",
+                vec![
+                    (Act::Decompile, "\u{E943}", "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
+                    (Act::DecompileCode, "\u{E8A5}", "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
+                    (Act::OpenFolder, "\u{E838}", "작업 폴더 열기", first("선택한 폴더를 엽니다."), p.is_some()),
+                ],
+            ),
+            (
+                "수정과 설치",
+                vec![
+                    (Act::Build, "\u{E90F}", "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
+                    (Act::BuildInstall, "\u{E8EA}", "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
+                    (Act::Install, "\u{E896}", "APK 설치", "앱 데이터는 유지됩니다.", ready && free),
+                ],
+            ),
+            (
+                "추출과 콘솔",
+                vec![
+                    (Act::Export(Kind::Original), "\u{EDE1}", "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
+                    (Act::DataConsole, "\u{E756}", "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
+                    (Act::AppConsole, "\u{E756}", "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
+                ],
+            ),
         ];
-        let (mut act, mut choose) = (None, None);
-        Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+        let (mut act, mut choose, mut open) = (None, None, None);
+        let card = || Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(Margin::same(10));
+        Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+            egui::Panel::bottom("remove").frame(Frame::new().inner_margin(Margin { top: 8, ..Margin::ZERO })).show_separator_line(false).show(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let b = egui::Button::new(RichText::new("삭제").color(t.error)).min_size(vec2(72.0, 28.0));
+                    if ui.add_enabled(ready && free && here, b).on_hover_text(remove).on_disabled_hover_text(or_gone(remove)).clicked() {
+                        act = Some(Act::Remove);
+                    }
+                });
+            });
+            let view = ui.available_height();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (name, value) in [("종류", or_gone(kind(a, t).0)), ("버전 코드", a.version_code.as_deref().unwrap_or("-")), ("설치한 곳", installer(a)), ("APK 위치", if here { a.path.as_str() } else { "-" })] {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(vec2(80.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_min_width(80.0);
-                            ui.label(RichText::new(name).color(t.text_weak));
-                        });
-                        ui.add(egui::Label::new(value).wrap());
-                    });
+                let top = ui.cursor().top();
+                let about = format!("종류 {}  ·  버전 코드 {}  ·  설치한 곳 {}", or_gone(kind(a, t).0), a.version_code.as_deref().unwrap_or("-"), installer(a));
+                ui.add(egui::Label::new(RichText::new(about).color(t.text_weak)).truncate());
+                if here {
+                    ui.add(egui::Label::new(RichText::new(&a.path).color(t.text_weak)).truncate());
                 }
-                ui.add_space(14.0);
-                for (what, name, text, on) in rows {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(on, egui::Button::new(name).min_size(vec2(150.0, 34.0))).clicked() {
-                            act = Some(what);
-                        }
-                        ui.add_space(6.0);
-                        if what == Act::OpenFolder && w.projects.len() > 1 {
-                            let name = |p: &Project| format!("{}{}", p.name(), if p.resources { "" } else { "  [-r]" });
-                            egui::ComboBox::from_id_salt("project").width(280.0).selected_text(p.map(name).unwrap_or_default()).show_ui(ui, |ui| {
-                                for (i, p) in w.projects.iter().enumerate() {
-                                    if ui.selectable_label(i == w.current, name(p)).clicked() {
-                                        choose = Some(i);
+                ui.add_space(6.0);
+                let mut group = |ui: &mut Ui, (title, tiles): &(&str, Vec<Tile>), rows: usize| {
+                    card().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(22.0 + rows as f32 * (theme::TILE + 6.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(RichText::new(*title).color(t.text_weak));
+                        for (what, icon, name, text, on) in tiles {
+                            let r = ui.add_enabled_ui(*on, |ui| theme::tile(ui, icon, name, text, *what == Act::Decompile)).inner;
+                            if matches!(what, Act::Export(_)) {
+                                egui::Popup::menu(&r).width(r.rect.width()).show(|ui| {
+                                    // As wide as the button it belongs to, with choices as easy to hit
+                                    ui.set_width(r.rect.width() - ui.spacing().menu_margin.sum().x - 2.0);
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    for (kind, icon, text, tip) in [
+                                        (Kind::Original, "\u{E8C8}", "원본 추출", "그대로 저장합니다. 서명이 유지됩니다."),
+                                        (Kind::Single, "\u{E7B8}", "단일 APK 추출", "하나로 합칩니다. 서명이 바뀝니다."),
+                                    ] {
+                                        if theme::tile(ui, icon, text, tip, false).clicked() {
+                                            act = Some(Act::Export(kind));
+                                        }
                                     }
-                                }
-                            });
-                        } else {
-                            ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
+                                });
+                            } else if r.clicked() {
+                                act = Some(*what);
+                            }
                         }
                     });
-                    ui.add_space(4.0);
+                };
+                if ui.available_width() >= WIDE {
+                    ui.columns(3, |cols| {
+                        for (ui, g) in cols.iter_mut().zip(&groups) {
+                            group(ui, g, 3);
+                        }
+                    });
+                } else {
+                    for g in &groups {
+                        group(ui, g, g.1.len());
+                    }
                 }
+                ui.add_space(3.0);
+                let left = view - (ui.cursor().top() - top);
+                card().show(ui, |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), (left - 22.0).max(60.0)));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("작업 폴더").color(t.text_weak));
+                    ui.add_space(3.0);
+                    if w.projects.is_empty() {
+                        ui.label("아직 작업 폴더가 없습니다. 디컴파일하면 여기에 생깁니다.");
+                        ui.add(egui::Label::new(RichText::new(format!("위치: {}", self.root().display())).color(t.text_weak)).wrap());
+                    }
+                    for (i, p) in w.projects.iter().enumerate() {
+                        let r = folder_row(ui, p, i == w.current, t);
+                        if r.double_clicked() {
+                            open = Some(p.dir.clone());
+                        }
+                        // A running task still needs to know which one it is for
+                        if r.clicked() && free {
+                            choose = Some(i);
+                        }
+                    }
+                });
             });
         });
         if let (Some(i), Some(w)) = (choose, &mut self.work) {
             w.current = i;
+        }
+        if let Some(dir) = open {
+            show_in_explorer(&dir);
         }
         if let Some(what) = act {
             self.act(what);
@@ -1081,8 +1154,6 @@ impl Rapps {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let mut copy = None;
         let mut open = None;
-        let mut wanted = None;
-        let (busy, ready) = (self.job.is_some(), self.ready());
         // Taken from the rows themselves: the offset reported afterwards may already be the next frame's
         let mut left = head.left();
         let out = egui::ScrollArea::both().auto_shrink(false).show_rows(ui, H, shown.len(), |ui, range| {
@@ -1130,27 +1201,9 @@ impl Rapps {
                     if ui.button("APK 위치 복사").clicked() {
                         copy = Some(a.path.clone());
                     }
-                    ui.separator();
-                    ui.add_enabled_ui(ready && !busy, |ui| {
-                        ui.menu_button("APK 추출", |ui| {
-                            for (kind, text, tip) in [
-                                (Kind::Original, "원본 추출", "폰에 있는 APK 파일을 그대로 저장합니다. 서명이 유지됩니다."),
-                                (Kind::Single, "단일 APK 추출", "나뉜 APK를 하나로 합칩니다. 서명이 바뀌므로 분석용입니다."),
-                            ] {
-                                if ui.button(text).on_hover_text(tip).clicked() {
-                                    if let Some(serial) = self.selected.clone() {
-                                        wanted = Some(Request { kind, serial, package: a.package.clone(), version: a.version_code.clone() });
-                                    }
-                                }
-                            }
-                        });
-                    });
                 });
             }
         });
-        if wanted.is_some() {
-            self.wanted = wanted;
-        }
         self.drawn = (left, w);
         if left < head.left() {
             ui.painter().vline(head.left() + w[0] - 1.0, out.inner_rect.y_range(), Stroke::new(1.0, t.border));
@@ -1307,6 +1360,32 @@ impl eframe::App for Rapps {
             });
         }
     }
+}
+
+/// A decompiled folder in the workspace: click to choose it, double-click to open it.
+fn folder_row(ui: &mut Ui, p: &Project, chosen: bool, t: &theme::Tokens) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let name = p.name();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, ui.is_enabled(), chosen, &name));
+    let fill = if chosen { t.accent_bg } else if resp.hovered() || resp.has_focus() { t.control_hover } else { egui::Color32::TRANSPARENT };
+    let painter = ui.painter();
+    painter.rect_filled(r, 4, fill);
+    if chosen {
+        painter.text(r.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, "\u{E73E}", FontId::new(12.0, egui::FontFamily::Name("icons".into())), t.accent);
+    }
+    let mut right = r.right() - 10.0;
+    let mut put = |text: &str, color, width: f32| {
+        painter.text(egui::pos2(right, r.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(12.0), color);
+        right -= width;
+    };
+    put(&p.made, t.text_weak, 120.0);
+    if r.width() >= 520.0 {
+        put(if p.resources { "코드 + 리소스" } else { "코드만 (-r)" }, t.text_weak, 100.0);
+        put(if p.built { "컴파일됨" } else { "" }, t.ok, 70.0);
+    }
+    let name = theme::cut(ui, &name, ui_font(), t.text, (right - r.left() - 30.0).max(40.0), 1);
+    painter.galley(egui::pos2(r.left() + 28.0, r.center().y - name.size().y / 2.0), name, t.text);
+    resp.on_hover_text(format!("{}\n더블클릭하면 폴더를 엽니다.", p.dir.display()))
 }
 
 /// Opens the code in jadx, or else the project's folder.
@@ -1469,21 +1548,10 @@ mod tests {
     #[test]
     fn export_menu() {
         for (item, kind) in [("원본 추출", Kind::Original), ("단일 APK 추출", Kind::Single)] {
-            let mut w = Win::new(vec2(1100.0, 700.0));
-            let row = find(&w.shapes, "com.example.app003").unwrap();
-            w.frame(vec![Event::PointerMoved(row)]);
-            for pressed in [true, false] {
-                w.frame(vec![Event::PointerButton { pos: row, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
-            }
-            for label in ["APK 추출", item] {
-                for _ in 0..5 {
-                    w.frame(vec![]);
-                }
-                let at = find(&w.shapes, label).unwrap_or_else(|| panic!("{label} is not in the menu"));
-                w.frame(vec![Event::PointerMoved(at)]);
-                w.button(at, true);
-                w.button(at, false);
-            }
+            let mut w = Win::with_work(None);
+            w.click("APK 추출");
+            assert!(w.app.wanted.is_none(), "asks which kind first");
+            w.click(item);
             let r = w.app.wanted.expect("an export was asked for");
             assert_eq!((r.kind, r.serial.as_str(), r.package.as_str()), (kind, "S", "com.example.app003"));
             assert_eq!(r.stem(), "com.example.app003-1");
@@ -1614,8 +1682,14 @@ mod tests {
         assert!(matches!(work(&w).1, Some(Ask::Again(p)) if p.name() == "two"));
         w.key(egui::Key::Escape);
         assert!(w.app.job.is_none() && w.app.work.is_some());
+        // A click chooses, but not under a running task, whose result belongs to the chosen one
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default() });
+        w.click("one");
+        assert_eq!(work(&w).0, "two");
+        w.app.job = None;
+        w.click("one");
+        assert_eq!(work(&w).0, "one");
         // The chosen folder stays chosen; an older signature asks before anything is removed
-        w.app.work.as_mut().unwrap().current = 1;
         w.app.refresh_projects(false);
         assert_eq!(work(&w).0, "one");
         let fail = || Some(Err("INSTALL_FAILED_UPDATE_INCOMPATIBLE".to_string()));
@@ -1630,6 +1704,21 @@ mod tests {
         w.frame(vec![]);
         assert!(work(&w).1.is_none() && w.app.result.is_some(), "removing a system app would not help");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_fits_the_window() {
+        let across = |width: f32| {
+            let mut w = Win::with_work(None);
+            w.size = vec2(width, 700.0);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let at = |label| find(&w.shapes, label).unwrap_or_else(|| panic!("{label} at {width}"));
+            assert!(at("삭제").x < width && at("삭제").y < 700.0, "always in reach");
+            (at("분석").y - at("수정과 설치").y).abs() < 1.0
+        };
+        assert!(across(1100.0));
+        assert!(!across(420.0));
     }
 
     #[test]
@@ -1674,11 +1763,12 @@ mod tests {
         w.frame(vec![]);
         assert!(w.app.work.as_ref().unwrap().gone, "removed, but the workspace stays");
         // Only what works without the app is left
-        for name in ["디컴파일", "디컴파일 (-r)", "삭제", "APK 폴더 콘솔"] {
+        for name in ["디컴파일", "디컴파일 (-r)", "삭제", "APK 추출", "APK 폴더 콘솔"] {
             w.click(name);
             let work = w.app.work.as_ref().unwrap();
             assert!(work.ask.is_none() && w.app.job.is_none() && w.app.result.is_none(), "{name}");
         }
+        assert!(find(&w.shapes, "원본 추출").is_none());
         w.click("APK 설치");
         assert!(w.app.install_on.take().is_some());
         // Installed again, even as exactly the same app

@@ -180,13 +180,23 @@ mod tests {
         // As left by a version that did not separate the files
         let raw = make("raw");
         let apk = build(&raw, &keys, &go, &|_| {}).unwrap();
-        let mut z = zip::ZipArchive::new(std::fs::File::open(apk).unwrap()).unwrap();
-        for (name, text) in [("res/raw/zqa.txt", "first"), ("res/raw/zQa.txt", "second")] {
-            assert_eq!(io::read_to_string(z.by_name(name).unwrap()).unwrap().trim(), text);
-        }
+        let has_both = |apk: &Path| {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(apk).unwrap()).unwrap();
+            for (name, text) in [("res/raw/zqa.txt", "first"), ("res/raw/zQa.txt", "second")] {
+                assert_eq!(io::read_to_string(z.by_name(name).unwrap()).unwrap().trim(), text);
+            }
+        };
+        has_both(&apk);
         assert!(raw.incomplete().is_none());
         let xml = make("xml");
-        assert!(build(&xml, &keys, &go, &|_| {}).unwrap_err().to_string().contains("zQa"), "says so instead of leaving one out");
+        let built = build(&xml, &keys, &go, &|_| {});
+        if cfg!(windows) {
+            // APKEditor separates them itself there
+            assert!(xml.incomplete().is_none());
+            has_both(&built.unwrap());
+        } else {
+            assert!(built.unwrap_err().to_string().contains("zQa"), "says so instead of leaving one out");
+        }
         // Without the original there is nothing to compare with
         std::fs::remove_file(raw.dir.join("original/base.apk")).unwrap();
         build(&raw, &keys, &go, &|_| {}).unwrap();

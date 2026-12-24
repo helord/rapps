@@ -169,18 +169,18 @@ pub fn apply_style(style: &mut egui::Style) {
     style.interaction.tooltip_delay = 0.4;
 }
 
-/// Installs both themes and picks one from the setting, so the app does not follow the Windows theme
+/// Installs both themes and picks one from the setting, so the app does not follow the system theme
 /// (egui's `set_visuals` only changes whichever theme happens to be active at that moment).
 pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false));
     ctx.all_styles_mut(apply_style);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-    // Windows title bar in the same theme
+    // Title bar in the same theme
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
 }
 
-/// Icon buttons in panel headers and tabs: Segoe Fluent Icons glyphs, frame only on hover.
+/// Icon buttons in panel headers and tabs: glyphs of `crate::icons`, frame only on hover.
 pub fn icon_button(glyph: &str, size: f32) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(glyph.to_string()).size(size).family(FontFamily::Name("icons".into()))).frame_when_inactive(false).min_size(Vec2::new(22.0, 20.0))
 }
@@ -242,64 +242,4 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, cur: &mut T, items: &[(
         });
     });
     changed
-}
-
-/// Windows title bar in the app's theme. winit's own theme command did not always repaint the
-/// caption, so set the DWM attribute on the app's top-level windows directly and redraw the frame.
-/// Cheap when nothing changed: call it every frame.
-pub fn sync_titlebar(ctx: &egui::Context, dark: bool) {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    static LAST: AtomicU8 = AtomicU8::new(2);
-    // winit may set its own theme while the window is first shown, so apply again a few times early on
-    // (by time, not by frames: an idle window hardly draws any)
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    static STEP: AtomicU8 = AtomicU8::new(0);
-    let step = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() / 250).min(12) as u8;
-    let early = STEP.swap(step, Ordering::Relaxed) != step;
-    if step < 12 {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
-    let want = dark as u8;
-    if LAST.load(Ordering::Relaxed) == want && !early {
-        return;
-    }
-    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> i32 {
-        unsafe {
-            if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
-                let v: i32 = lp as i32;
-                DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &v as *const i32 as *const _, 4);
-                // Windows 11: paint the caption in the app's own chrome colour (ignored on Windows 10)
-                let t = tokens(v != 0);
-                let bgr = |c: Color32| c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16;
-                let (cap, txt) = (bgr(t.chrome), bgr(t.text));
-                DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR as u32, &cap as *const u32 as *const _, 4);
-                DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR as u32, &txt as *const u32 as *const _, 4);
-                SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-                use windows_sys::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
-                RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
-            }
-            1
-        }
-    }
-    let mut found = 0u32;
-    unsafe extern "system" fn count(h: HWND, lp: LPARAM) -> i32 {
-        unsafe {
-            if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
-                *(lp as *mut u32) += 1;
-            }
-            1
-        }
-    }
-    unsafe {
-        EnumThreadWindows(GetCurrentThreadId(), Some(count), &mut found as *mut u32 as LPARAM);
-        if found == 0 {
-            return; // window not shown yet: try again next frame
-        }
-        EnumThreadWindows(GetCurrentThreadId(), Some(each), want as LPARAM);
-    }
-    LAST.store(want, Ordering::Relaxed);
 }

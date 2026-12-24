@@ -604,7 +604,8 @@ impl Rapps {
     }
 
     fn work_toolbar(&mut self, ui: &mut Ui) {
-        let mut back = self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| w.ask.is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // With a menu open, Esc only closes that
+        let mut back = !egui::Popup::is_any_open(ui.ctx()) && self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| w.ask.is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             back |= ui.add(theme::icon_button(icons::BACK, 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
@@ -1266,9 +1267,7 @@ impl Rapps {
             };
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, color);
-            ui.label(text);
-            ui.add_space(10.0);
-            ui.label(RichText::new(&self.note).color(t.text_weak));
+            // From the right: a long note gets what is left
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.apps.is_empty() {
                     ui.label(format!("{shown} / {}개", self.apps.len()));
@@ -1276,6 +1275,12 @@ impl Rapps {
                 if self.loading {
                     ui.add(egui::Spinner::new().size(14.0));
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(text).truncate());
+                    ui.add_space(10.0);
+                    // Shows all of it when pointed at
+                    ui.add(egui::Label::new(RichText::new(&self.note).color(t.text_weak)).truncate());
+                });
             });
         });
     }
@@ -1690,6 +1695,36 @@ mod tests {
         w.app.job = None;
         w.click("APK 설치");
         assert_eq!(w.app.install_on.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn esc_closes_only_the_open_menu() {
+        let mut w = Win::with_work(None);
+        w.click("APK 추출");
+        assert!(find(&w.shapes, "단일 APK 추출").is_some());
+        w.key(egui::Key::Escape);
+        assert!(w.app.work.is_some(), "still in the workspace");
+        assert!(find(&w.shapes, "단일 APK 추출").is_none(), "the menu is closed");
+        w.key(egui::Key::Escape);
+        assert!(w.app.work.is_none());
+    }
+
+    #[test]
+    fn a_long_note_leaves_room_for_the_count() {
+        for width in [1100.0, 420.0] {
+            let mut w = Win::new(vec2(width, 700.0));
+            w.app.note = format!("디컴파일했습니다: /Users/{}", "long/".repeat(80));
+            w.frame(vec![]);
+            let edges = |start: &str| {
+                w.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with(start) => Some((t.pos.x + t.galley.rect.left(), t.pos.x + t.galley.rect.right())),
+                    _ => None,
+                })
+            };
+            let (note, count) = (edges("디컴파일했습니다").unwrap(), edges("300 / 300개").unwrap());
+            assert!(note.1 <= count.0, "{width}: {note:?} {count:?}");
+            assert!(count.1 <= width);
+        }
     }
 
     #[test]

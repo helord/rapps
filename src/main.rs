@@ -2,56 +2,68 @@
 
 mod adb;
 mod app;
+mod case;
 mod export;
+mod icons;
+mod os;
 mod project;
 mod settings;
 mod sign;
 mod theme;
 mod work;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The same on every PC, for Korean and Latin alike.
+/// For Korean and Latin alike: the same on every PC, and on a Mac in case its own fonts are missing.
 static PRETENDARD: &[u8] = include_bytes!("../assets/Pretendard-Regular.otf");
 
-/// Pretendard, then Windows fonts for what it lacks; Cascadia Mono / Consolas and Segoe icons.
+/// Pretendard and the system's fonts, each for what the one before lacks: the system's come first on
+/// a Mac. A system font for fixed-width text.
 fn setup_fonts(ctx: &egui::Context) {
     use egui::FontFamily::{Monospace, Name, Proportional};
     let mut fonts = egui::FontDefinitions::default();
-    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    let mut load = |name: &str, file: &str| match std::fs::read(dir.join(file)) {
-        Ok(data) => {
+    let mut load = |name: &str, files: &[&str]| match files.iter().find_map(|f| std::fs::read(os::fonts().join(f)).ok()) {
+        Some(data) => {
             fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(data)));
             true
         }
-        Err(_) => false,
+        None => false,
     };
-    let segoe = load("segoe-ui", "segoeui.ttf");
-    let malgun = load("malgun", "malgun.ttf");
-    let mono = load("mono", "CascadiaMono.ttf") || load("mono", "consola.ttf");
-    let icons = load("segoe-icons", "SegoeIcons.ttf") || load("segoe-icons", "segmdl2.ttf");
+    let latin = load("latin", os::LATIN_FONTS);
+    let korean = load("korean", os::KOREAN_FONTS);
+    let mono = load("mono", os::MONO_FONTS);
+    let icons = icons::font().map(|f| fonts.font_data.insert("symbols".to_owned(), Arc::new(f))).is_some();
     fonts.font_data.insert("pretendard".to_owned(), Arc::new(egui::FontData::from_static(PRETENDARD)));
     let mut add = |fam: egui::FontFamily, name: &str, first: bool| {
         let f = fonts.families.entry(fam).or_default();
         f.insert(if first { 0 } else { f.len() }, name.to_owned());
     };
-    // Before Malgun Gothic, for the Korean text among fixed-width letters
-    add(Monospace, "pretendard", false);
-    if malgun {
-        add(Proportional, "malgun", true);
-        add(Monospace, "malgun", false);
+    if os::SYSTEM_FONTS_FIRST {
+        add(Proportional, "pretendard", true);
     }
-    if segoe {
-        add(Proportional, "segoe-ui", true);
+    // For the Korean text among fixed-width letters
+    if !os::SYSTEM_FONTS_FIRST {
+        add(Monospace, "pretendard", false);
     }
-    add(Proportional, "pretendard", true);
+    if korean {
+        add(Proportional, "korean", true);
+        add(Monospace, "korean", false);
+    }
+    if os::SYSTEM_FONTS_FIRST {
+        add(Monospace, "pretendard", false);
+    }
+    if latin {
+        add(Proportional, "latin", true);
+    }
+    if !os::SYSTEM_FONTS_FIRST {
+        add(Proportional, "pretendard", true);
+    }
     if mono {
         add(Monospace, "mono", true);
     }
     let mut list = fonts.families.get(&Proportional).cloned().unwrap_or_default();
     if icons {
-        list.insert(0, "segoe-icons".to_owned());
+        list.insert(0, "symbols".to_owned());
     }
     fonts.families.insert(Name("icons".into()), list);
     ctx.set_fonts(fonts);
@@ -72,9 +84,19 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba, width: N as u32, height: N as u32 }
 }
 
+/// Leaves nothing running or lying around. Doing it twice is fine.
+fn clean_up() {
+    adb::stop_server();
+    // Only when empty: another window may be using it
+    let _ = std::fs::remove_dir(settings::home().join("temp"));
+}
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
     settings::take_over();
-    let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([420.0, 300.0]).with_icon(Arc::new(icon()));
+    // A Mac app has its icon in the bundle
+    let icon = if os::bundle().is_some() { egui::IconData::default() } else { icon() };
+    let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([420.0, 300.0]).with_icon(Arc::new(icon));
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let r = eframe::run_native(
         "rapps",
@@ -84,8 +106,6 @@ fn main() -> eframe::Result {
             Ok(Box::new(app::Rapps::new(&cc.egui_ctx)))
         }),
     );
-    adb::stop_server();
-    // Only when empty: another window may be using it
-    let _ = std::fs::remove_dir(settings::home().join("temp"));
+    clean_up();
     r
 }

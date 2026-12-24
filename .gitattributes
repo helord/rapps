@@ -1,3 +1,5 @@
 * text=auto
 *.jar binary
 *.otf binary
+*.sh text eol=lf
+*.icns binary

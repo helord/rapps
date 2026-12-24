@@ -10,7 +10,7 @@
 //! ```
 
 use crate::export::{self, Request};
-use crate::{adb, settings, sign};
+use crate::{adb, case, os, settings, sign};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -41,23 +41,9 @@ fn apks(dir: &Path) -> Vec<PathBuf> {
     all.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk"))).collect()
 }
 
-/// A file's last change as `2026-01-31 09:05`, empty when unknown.
-fn changed(file: &Path) -> String {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let Ok(m) = std::fs::metadata(file) else { return String::new() };
-    let t = m.last_write_time();
-    let t = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    // SAFETY: all pointers are to live values; null means the current time zone
-    let ok = unsafe { FileTimeToSystemTime(&t, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) != 0 };
-    if ok { format!("{:04}-{:02}-{:02} {:02}:{:02}", here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute) } else { String::new() }
-}
-
 impl Project {
     fn new(dir: PathBuf, stem: String, resources: bool) -> Self {
-        let mut p = Project { made: changed(&dir.join("project.txt")), dir, stem, resources, built: false };
+        let mut p = Project { made: os::changed(&dir.join("project.txt")), dir, stem, resources, built: false };
         p.built = p.output().is_file();
         p
     }
@@ -125,6 +111,7 @@ pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, st
     let mode = if resources { "xml" } else { "raw" };
     export::apkeditor(&java, dir, &["d", "-t", mode, "-i", &whole, "-o", "src"], cancel, "디컴파일하지 못했습니다.")?;
     export::check(cancel)?;
+    case::separate(&dir.join(&whole), &dir.join("src"))?;
     std::fs::write(dir.join("project.txt"), format!("{}\n{}\n{mode}\n", r.package, r.stem()))?;
     Ok(Project::new(folder.keep(), r.stem(), resources))
 }
@@ -140,6 +127,8 @@ pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String
     const PART: &str = "build.part";
     let part = p.dir.join(PART);
     let run = || {
+        // Folders made before this was done when decompiling
+        case::separate(&p.whole()?, &p.src())?;
         // The cache could hide an edit made within the clock's precision
         export::apkeditor(&java, &p.dir, &["b", "-no-cache", "-f", "-i", "src", "-o", PART], cancel, "컴파일하지 못했습니다.")?;
         export::check(cancel)?;
@@ -171,7 +160,7 @@ mod tests {
         }
         let v = list(w.path(), "com.x");
         assert_eq!(v.iter().map(|p| (p.name(), p.resources)).collect::<Vec<_>>(), [("b".to_string(), false), ("a".to_string(), true)]);
-        assert!(v[0].output().ends_with(r"b\b-mod.apk"));
+        assert!(v[0].output().ends_with("b/b-mod.apk"));
         assert!(v[0].made.len() == 16 && v[0].made.starts_with("20"), "{}", v[0].made);
         assert!(!v[0].built);
         std::fs::write(v[0].output(), "").unwrap();

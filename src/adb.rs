@@ -1,15 +1,13 @@
-//! Talks to the adb server (127.0.0.1:5037) over its socket protocol. adb.exe itself is only
+//! Talks to the adb server (127.0.0.1:5037) over its socket protocol. The adb program itself is only
 //! needed to start that server.
 
+use crate::{os, settings};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -46,7 +44,7 @@ fn port() -> u16 {
     std::env::var("ANDROID_ADB_SERVER_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5037)
 }
 
-/// adb.exe on PATH, in the Android SDK, or next to this program. The PC's own adb comes first:
+/// adb on PATH, in the Android SDK, or next to this program. The PC's own adb comes first:
 /// two adb versions in use at once keep stopping each other's server.
 pub fn find_adb() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -58,14 +56,15 @@ pub fn find_adb() -> Option<PathBuf> {
             dirs.push(PathBuf::from(d).join("platform-tools"));
         }
     }
-    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
-    }
-    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        dirs.push(d.join("platform-tools"));
-        dirs.push(d);
-    }
-    dirs.into_iter().map(|d| d.join("adb.exe")).find(|p| p.is_file())
+    dirs.extend(os::adb_dirs());
+    let d = settings::program();
+    dirs.push(d.join("platform-tools"));
+    dirs.push(d);
+    dirs.into_iter().map(|d| d.join(os::ADB)).find(|p| p.is_file())
+}
+
+pub fn need_adb() -> io::Result<PathBuf> {
+    find_adb().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{0}를 찾지 못했습니다. Android Platform Tools를 설치하거나 {0}를 이 프로그램과 같은 폴더에 넣어 주세요.", os::ADB)))
 }
 
 struct Server {
@@ -82,7 +81,7 @@ fn start_server() -> io::Result<()> {
     if server.closing {
         return Err(io::Error::other("프로그램을 닫는 중입니다."));
     }
-    let adb = find_adb().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "adb.exe를 찾지 못했습니다. Android Platform Tools를 설치하거나 adb.exe를 이 프로그램과 같은 폴더에 넣어 주세요."))?;
+    let adb = need_adb()?;
     // Null handles: the server stays running and would keep a pipe open forever
     let mut c = Command::new(&adb);
     // Working in our folder, it would keep that from being deleted
@@ -90,75 +89,37 @@ fn start_server() -> io::Result<()> {
         c.current_dir(d);
     }
     // The server writes adb.log there
-    let data = crate::settings::dir();
+    let data = settings::dir();
     if std::fs::create_dir_all(&data).is_ok() {
-        c.env("TMP", &data).env("TEMP", &data);
+        os::set_temp(&mut c, &data);
     }
-    let st = c.arg("start-server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).status()?;
+    let st = os::no_window(&mut c).arg("start-server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
     if !st.success() {
         return Err(io::Error::other("adb 서버를 시작하지 못했습니다."));
     }
-    server.started = listener(port());
+    server.started = os::listener(port());
     Ok(())
-}
-
-/// Id of the process listening on a local TCP port.
-fn listener(port: u16) -> Option<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
-    const AF_INET: u32 = 2;
-    const ROW: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
-    let mut size = 0u32;
-    // The table may grow between two calls
-    for _ in 0..5 {
-        // A count, then the rows, all made of u32
-        let mut buf = vec![0u32; size as usize / 4 + 1];
-        size = buf.len() as u32 * 4;
-        // SAFETY: `buf` has `size` writable bytes and outlives the call
-        let r = unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) };
-        if r == 0 {
-            // State, local address, local port in network order, remote address and port, process
-            return buf[1..].chunks_exact(ROW).take(buf[0] as usize).find(|r| u16::from_be(r[2] as u16) == port).map(|r| r[5]);
-        }
-    }
-    None
 }
 
 /// Stops the adb server when this program started it or it runs from this program's folder, so
 /// that nothing stays running and the folder can be deleted. Another program's server is left alone.
 pub fn stop_server() {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject};
     let mut server = SERVER.lock().unwrap_or_else(PoisonError::into_inner);
     server.closing = true;
-    let Some(pid) = listener(port()) else { return };
-    // SAFETY: plain calls on a handle that is checked and closed once; `path` has `len` characters
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return;
+    let Some(pid) = os::listener(port()) else { return };
+    let started = server.started == Some(pid);
+    let ours = |path: &Path| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(os::ADB)) && (started || in_our_folder(path));
+    os::stop(pid, ours, || {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port()));
+        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = request(&mut s, "host:kill");
         }
-        let mut path = vec![0u16; 32768];
-        let mut len = path.len() as u32;
-        let known = QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) != 0;
-        let path = PathBuf::from(String::from_utf16_lossy(&path[..if known { len as usize } else { 0 }]));
-        let is_adb = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("adb.exe"));
-        if is_adb && (server.started == Some(pid) || in_our_folder(&path)) {
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port()));
-            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = request(&mut s, "host:kill");
-            }
-            if WaitForSingleObject(h, 3000) != WAIT_OBJECT_0 {
-                TerminateProcess(h, 1);
-                WaitForSingleObject(h, 1000);
-            }
-        }
-        CloseHandle(h);
-    }
+    });
 }
 
-fn in_our_folder(path: &std::path::Path) -> bool {
-    let ours = std::env::current_exe().ok().and_then(|p| p.parent()?.canonicalize().ok());
+fn in_our_folder(path: &Path) -> bool {
+    let ours = settings::program().canonicalize().ok();
     ours.zip(path.canonicalize().ok()).is_some_and(|(d, p)| p.starts_with(d))
 }
 
@@ -360,11 +321,11 @@ mod tests {
     fn finds_who_listens() {
         let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        assert_eq!(listener(port), Some(std::process::id()));
+        assert_eq!(os::listener(port), Some(std::process::id()));
         drop(l);
-        assert_eq!(listener(port), None);
+        assert_eq!(os::listener(port), None);
         assert!(in_our_folder(&std::env::current_exe().unwrap()));
-        assert!(!in_our_folder(&PathBuf::from(r"C:\Windows\explorer.exe")));
+        assert!(!in_our_folder(&PathBuf::from(if cfg!(windows) { r"C:\Windows\explorer.exe" } else { "/bin/ls" })));
     }
 
     #[test]

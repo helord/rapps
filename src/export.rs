@@ -155,13 +155,15 @@ pub fn run(r: &Request, dest: &Path, keys: &Path, cancel: &AtomicBool, step: &dy
         return Ok(Done { path: dest.to_path_buf(), note: "원래 APK가 하나인 앱이라 원본 그대로 저장했습니다. 서명도 원본입니다.".to_string() });
     }
     let java = find_java().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "단일 APK로 합치려면 Java가 필요합니다. Java를 설치하거나, 이 프로그램 옆의 jre 폴더에 넣어 주세요. 원본 추출은 Java 없이도 됩니다."))?;
+    // Before the long work, so a problem with the key shows at once
+    let signer = sign::Signer::load(keys)?;
     pull_all(r, &remote, &input, cancel, step)?;
     step(format!("APK {}개 합치는 중", remote.len()));
     merge(&java, work.path(), cancel)?;
     check(cancel)?;
     step("서명하는 중".to_string());
     let merged = work.path().join("out.apk");
-    sign::sign(&merged, &sign::Signer::load(keys)?)?;
+    sign::sign(&merged, &signer)?;
     put(&merged, dest)?;
     Ok(Done { path: dest.to_path_buf(), note: format!("APK {}개를 하나로 합쳤습니다. 분석용입니다. 서명이 원본과 달라서 금융 앱처럼 무결성을 검사하는 앱은 실행되지 않을 수 있습니다.", remote.len()) })
 }

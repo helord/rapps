@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File bundle.ps1
 저장소에 없는 개인 파일은 `%APPDATA%\rapps`에 있습니다. 없어도 새로 만들어집니다.
 
 - `columns.txt`: 열 너비
-- `signing-key.der`, `signing-cert.der`: 합친 APK의 서명 키. 새 PC에서 추출한 단일 APK를 예전 PC에서 추출한 것 위에 덮어 설치하려면 두 파일을 함께 옮겨야 합니다. 저장소에는 올리지 마세요.
+- `signing-key.der`, `signing-cert.der`: 합친 APK의 서명 키. 새 PC에서 추출한 단일 APK를 예전 PC에서 추출한 것 위에 덮어 설치하려면 두 파일을 함께 옮겨야 합니다. 하나만 있거나 서로 맞지 않으면 기존 키를 덮어쓰지 않고 오류로 알립니다. 저장소에는 올리지 마세요.
 
 실제 폰으로 추출을 시험하려면(PowerShell):
 

@@ -117,7 +117,7 @@ pub fn track(mut on_change: impl FnMut(Vec<Device>)) -> io::Error {
     run().err().unwrap_or_else(|| io::Error::other("adb 연결이 끝났습니다."))
 }
 
-fn shell(serial: &str, cmd: &str) -> io::Result<String> {
+pub fn shell(serial: &str, cmd: &str) -> io::Result<String> {
     let mut s = connect()?;
     request(&mut s, &format!("host:transport:{serial}"))?;
     request(&mut s, &format!("shell:{cmd}"))?;
@@ -126,7 +126,7 @@ fn shell(serial: &str, cmd: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn current_user(serial: &str) -> io::Result<u32> {
+pub fn current_user(serial: &str) -> io::Result<u32> {
     Ok(shell(serial, "am get-current-user")?.trim().parse().unwrap_or(0))
 }
 

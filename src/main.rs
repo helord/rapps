@@ -6,6 +6,7 @@ mod export;
 mod settings;
 mod sign;
 mod theme;
+mod work;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,9 +1,11 @@
 //! The window: toolbar on top, phones on the left, the app list in the middle, status bar below.
+//! Double-clicking an app puts its workspace in place of the list.
 
 use crate::adb::{self, App, Device, State};
 use crate::export::{self, Kind, Request};
 use crate::settings;
 use crate::theme;
+use crate::work::{self, Access};
 use egui::{Align, Align2, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +22,36 @@ enum Msg {
     Step(String),
     /// The export ended; `None` when no place was chosen or it was cancelled
     Exported(Option<Result<export::Done, String>>),
+    /// A task of the workspace ended; `None` when no file was chosen or it was cancelled
+    Worked(Task, Option<Result<String, String>>),
+    /// How to reach the data of app `.1` on phone `.0`
+    Access(String, String, Result<Access, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Task {
+    Decompile,
+    Install,
+    Remove,
+}
+
+/// The app whose workspace is open, on the selected phone.
+struct Work {
+    app: App,
+    /// `None` while the phone is being asked
+    access: Option<Result<Access, String>>,
+    /// Asking whether to remove the app
+    confirm: bool,
+}
+
+/// What was clicked in the workspace.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Decompile,
+    Install,
+    Remove,
+    DataConsole,
+    AppConsole,
 }
 
 struct Job {
@@ -68,6 +100,11 @@ pub struct Rapps {
     wanted: Option<Request>,
     job: Option<Job>,
     result: Option<Result<export::Done, String>>,
+    /// Title for a failed `result`
+    failed: &'static str,
+    work: Option<Work>,
+    /// Phone to install on, once the window is at hand for the file dialog
+    install_on: Option<String>,
     /// When the user closed the window during an export; it closes once the export has cleaned up
     closing: Option<Instant>,
 }
@@ -143,6 +180,9 @@ impl Rapps {
             wanted: None,
             job: None,
             result: None,
+            failed: "",
+            work: None,
+            install_on: None,
             closing: None,
         }
     }
@@ -163,6 +203,7 @@ impl Rapps {
         self.apps.clear();
         self.apps_error = None;
         self.row = None;
+        self.work = None;
         self.note.clear();
     }
 
@@ -227,7 +268,33 @@ impl Rapps {
                 }
                 Msg::Exported(r) => {
                     self.job = None;
+                    self.failed = "APK를 추출하지 못했습니다";
                     self.result = r;
+                }
+                Msg::Worked(task, r) => {
+                    self.job = None;
+                    if task != Task::Decompile && self.ready() {
+                        self.load();
+                    }
+                    match r {
+                        Some(Ok(note)) => self.note = note,
+                        Some(Err(e)) => {
+                            self.failed = match task {
+                                Task::Decompile => "디컴파일하지 못했습니다",
+                                Task::Install => "설치하지 못했습니다",
+                                Task::Remove => "삭제하지 못했습니다",
+                            };
+                            self.result = Some(Err(e));
+                        }
+                        None => {}
+                    }
+                }
+                Msg::Access(serial, package, a) => {
+                    if let Some(w) = &mut self.work {
+                        if self.selected.as_ref() == Some(&serial) && w.app.package == package {
+                            w.access = Some(a);
+                        }
+                    }
                 }
                 Msg::Apps(id, r) => {
                     if id != self.load_id.load(Ordering::Relaxed) {
@@ -238,6 +305,14 @@ impl Rapps {
                         Ok(a) => {
                             self.apps = a;
                             self.fit = None;
+                            // The app may have been replaced or removed
+                            if let Some(package) = self.work.as_ref().map(|w| w.app.package.clone()) {
+                                match self.apps.iter().find(|a| a.package == package).cloned() {
+                                    Some(a) if self.work.as_ref().is_some_and(|w| w.app == a) => {}
+                                    Some(a) => self.open(a),
+                                    None => self.work = None,
+                                }
+                            }
                         }
                         Err(e) => {
                             self.apps.clear();
@@ -287,6 +362,169 @@ impl Rapps {
         });
     }
 
+    /// Opens an app's workspace.
+    fn open(&mut self, app: App) {
+        let Some(serial) = self.selected.clone() else { return };
+        let (tx, ctx, package) = (self.tx.clone(), self.ctx.clone(), app.package.clone());
+        self.row = Some(package.clone());
+        self.work = Some(Work { app, access: None, confirm: false });
+        std::thread::spawn(move || {
+            let a = work::access(&serial, &package).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Access(serial, package, a));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs a task away from the UI thread. `f` returns `None` when no file was chosen.
+    fn run_task(&mut self, task: Task, text: &str, f: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> std::io::Result<Option<String>> + Send + 'static) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone() });
+        self.note.clear();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let send = |m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let out = f(&cancel, &|s| send(Msg::Step(s)));
+            let stopped = cancel.load(Ordering::Relaxed) && out.is_err();
+            send(Msg::Worked(task, if stopped { None } else { out.map_err(|e| e.to_string()).transpose() }));
+        });
+    }
+
+    fn install(&mut self, serial: String, dialog: rfd::FileDialog) {
+        self.run_task(Task::Install, "설치할 APK 선택 중", move |cancel, step| {
+            let Some(files) = dialog.set_title("설치할 APK 선택 (split APK는 모두 함께 선택)").add_filter("APK", &["apk"]).pick_files() else { return Ok(None) };
+            export::check(cancel)?;
+            work::install(&serial, &files, cancel, step).map(Some)
+        });
+    }
+
+    fn act(&mut self, act: Act) {
+        let (Some(w), Some(serial)) = (&mut self.work, self.selected.clone()) else { return };
+        let app = w.app.clone();
+        let command = match act {
+            Act::Decompile => {
+                let r = Request { kind: Kind::Original, serial, package: app.package, version: app.version_code };
+                return self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| work::decompile(&r, cancel, step).map(Some));
+            }
+            Act::Install => {
+                self.install_on = Some(serial);
+                return;
+            }
+            Act::Remove => {
+                w.confirm = true;
+                return;
+            }
+            Act::DataConsole => match &w.access {
+                Some(Ok(a)) => work::data_command(a, &app.package),
+                _ => return,
+            },
+            Act::AppConsole => work::app_command(&app.path),
+        };
+        if let Err(e) = command.and_then(|c| work::open_console(&serial, &format!("rapps - {}", app.package), &c)) {
+            self.failed = "콘솔을 열지 못했습니다";
+            self.result = Some(Err(e.to_string()));
+        }
+    }
+
+    fn work_toolbar(&mut self, ui: &mut Ui) {
+        let mut back = self.result.is_none() && self.work.as_ref().is_some_and(|w| !w.confirm) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            back |= ui.add(theme::icon_button("\u{E72B}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
+            if let Some(w) = &self.work {
+                ui.add(egui::Label::new(RichText::new(&w.app.package).size(15.0).strong()).truncate());
+            }
+        });
+        if back {
+            self.work = None;
+        }
+    }
+
+    fn work_page(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(self.dark);
+        let (free, ready) = (self.job.is_none() && !self.loading, self.ready());
+        let Some(w) = &self.work else { return };
+        let a = &w.app;
+        let (data, data_ok) = match &w.access {
+            None => ("폰의 권한을 확인하는 중입니다. 폰에 허용 창이 뜨면 허용해 주세요.".to_string(), false),
+            Some(Err(e)) => (format!("권한을 확인하지 못했습니다: {e}"), false),
+            Some(Ok(Access { how: None, .. })) => ("열 수 없습니다. root 권한이 있는 기기이거나 디버그용 앱이어야 합니다.".to_string(), false),
+            Some(Ok(x)) => (work::data_dir(x.user, &a.package), true),
+        };
+        let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
+        let rows = [
+            (Act::Decompile, "디컴파일", "APK를 PC로 복사해 jadx로 엽니다.", ready && free),
+            (Act::Install, "설치", "PC의 APK를 설치하거나 덮어씁니다. 앱 데이터는 유지됩니다.", ready && free),
+            (Act::Remove, "삭제", remove, ready && free),
+            (Act::DataConsole, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
+            (Act::AppConsole, "APK 폴더 콘솔", work::app_dir(&a.path), ready),
+        ];
+        let mut act = None;
+        Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for (name, value) in [("종류", kind(a, t).0), ("버전 코드", a.version_code.as_deref().unwrap_or("-")), ("설치한 곳", installer(a)), ("APK 위치", a.path.as_str())] {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(vec2(80.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(80.0);
+                            ui.label(RichText::new(name).color(t.text_weak));
+                        });
+                        ui.add(egui::Label::new(value).wrap());
+                    });
+                }
+                ui.add_space(14.0);
+                for (what, name, text, on) in rows {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(on, egui::Button::new(name).min_size(vec2(150.0, 34.0))).clicked() {
+                            act = Some(what);
+                        }
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        if let Some(what) = act {
+            self.act(what);
+        }
+    }
+
+    /// Asks before removing the app.
+    fn remove_dialog(&mut self) {
+        let Some(w) = self.work.as_mut().filter(|w| w.confirm) else { return };
+        let t = theme::tokens(self.dark);
+        let phone = self.devices.iter().flatten().find(|d| Some(&d.serial) == self.selected.as_ref()).map(|d| format!("{} ({})", d.name(), d.serial)).unwrap_or_default();
+        let (mut yes, mut no) = (false, false);
+        let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
+        let modal = egui::Modal::new(egui::Id::unique("remove app")).frame(frame).show(&self.ctx, |ui| {
+            ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 460.0));
+            ui.label(RichText::new("이 앱을 삭제할까요?").size(16.0).strong());
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(&w.app.package).wrap());
+            ui.add(egui::Label::new(RichText::new(phone).color(t.text_weak)).wrap());
+            ui.add_space(4.0);
+            let text = if w.app.system { "시스템 앱을 현재 사용자에게서 제거합니다. 기기가 제대로 동작하지 않을 수 있습니다." } else { "모든 사용자에게서 앱과 데이터가 삭제되며 되돌릴 수 없습니다." };
+            ui.add(egui::Label::new(RichText::new(text).color(t.warn)).wrap());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                yes = ui.button("앱 삭제").clicked();
+                no = ui.button("취소").clicked();
+            });
+        });
+        if yes || no || modal.should_close() {
+            w.confirm = false;
+        }
+        let app = w.app.clone();
+        if let (true, Some(serial)) = (yes && self.job.is_none(), self.selected.clone()) {
+            self.run_task(Task::Remove, "삭제하는 중", move |cancel, _| {
+                export::check(cancel)?;
+                work::remove(&serial, &app).map(Some)
+            });
+        }
+    }
+
     fn result_dialog(&mut self) {
         let Some(r) = &self.result else { return };
         let t = theme::tokens(self.dark);
@@ -294,7 +532,7 @@ impl Rapps {
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
         let modal = egui::Modal::new(egui::Id::unique("export result")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 460.0));
-            let title = if r.is_ok() { "APK 추출 완료" } else { "APK를 추출하지 못했습니다" };
+            let title = if r.is_ok() { "APK 추출 완료" } else { self.failed };
             ui.label(RichText::new(title).size(16.0).strong());
             ui.add_space(8.0);
             match r {
@@ -560,6 +798,7 @@ impl Rapps {
         // The header stays in place; it is painted after the rows, when the scroll position is known
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let mut copy = None;
+        let mut open = None;
         let mut wanted = None;
         let (busy, ready) = (self.job.is_some(), self.ready());
         // Taken from the rows themselves: the offset reported afterwards may already be the next frame's
@@ -595,10 +834,14 @@ impl Rapps {
                     self.row = Some(a.package.clone());
                 }
                 if resp.double_clicked() {
-                    copy = Some(a.package.clone());
+                    open = Some(a.clone());
                 }
                 let resp = resp.on_hover_text(format!("{}\n{}", a.package, a.path));
                 resp.context_menu(|ui| {
+                    if ui.button("작업창 열기").clicked() {
+                        open = Some(a.clone());
+                    }
+                    ui.separator();
                     if ui.button("패키지 이름 복사").clicked() {
                         copy = Some(a.package.clone());
                     }
@@ -634,6 +877,9 @@ impl Rapps {
         if let Some(c) = copy {
             let note = format!("복사함: {c}");
             self.copy(c, note);
+        }
+        if let Some(a) = open {
+            self.open(a);
         }
     }
 
@@ -733,7 +979,7 @@ impl Rapps {
         let shown = self.visible();
         let canvas = theme::tokens(self.dark).canvas;
         let narrow = ui.available_width() < NARROW;
-        egui::Panel::top("toolbar").frame(Frame::new().fill(canvas).inner_margin(Margin::symmetric(6, 5))).show(ui, |ui| self.toolbar(ui, &shown, narrow));
+        egui::Panel::top("toolbar").frame(Frame::new().fill(canvas).inner_margin(Margin::symmetric(6, 5))).show(ui, |ui| if self.work.is_some() { self.work_toolbar(ui) } else { self.toolbar(ui, &shown, narrow) });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, shown.len()));
         // The status bar names the phone too, so a small window only needs the panel to choose one
         if !narrow || self.devices.as_ref().is_some_and(|d| d.len() > 1) {
@@ -741,7 +987,8 @@ impl Rapps {
         }
         // The toolbar, or a phone picked in the panel, may have changed what is listed
         let shown = self.visible();
-        egui::CentralPanel::default().frame(Frame::NONE.fill(canvas)).show(ui, |ui| self.list(ui, &shown));
+        egui::CentralPanel::default().frame(Frame::NONE.fill(canvas)).show(ui, |ui| if self.work.is_some() { self.work_page(ui) } else { self.list(ui, &shown) });
+        self.remove_dialog();
         self.result_dialog();
     }
 }
@@ -756,6 +1003,9 @@ impl eframe::App for Rapps {
         self.draw(ui);
         if let Some(r) = self.wanted.take() {
             self.export(r, rfd::FileDialog::new().set_parent(frame));
+        }
+        if let Some(serial) = self.install_on.take() {
+            self.install(serial, rfd::FileDialog::new().set_parent(frame));
         }
     }
 }
@@ -957,6 +1207,95 @@ mod tests {
         w.app.closing = Instant::now().checked_sub(CLOSE_WAIT);
         w.close();
         assert!(!w.commands.contains(&CancelClose));
+    }
+
+    impl Win {
+        fn click(&mut self, label: &str) {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            let at = find(&self.shapes, label).unwrap_or_else(|| panic!("{label} is not shown"));
+            self.frame(vec![Event::PointerMoved(at)]);
+            self.button(at, true);
+            self.button(at, false);
+            self.time += 1.0;
+            self.frame(vec![]);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![]);
+        }
+
+        /// Opens the workspace without asking a phone.
+        fn with_work(access: Option<work::How>) -> Self {
+            let mut w = Win::new(vec2(1100.0, 700.0));
+            let app = w.app.apps[3].clone();
+            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), confirm: false });
+            w.frame(vec![]);
+            w
+        }
+    }
+
+    #[test]
+    fn double_click_opens_the_workspace() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        // No such phone: the question about access fails, wherever this runs
+        w.app.selected = Some("rapps-test-no-such-phone".into());
+        w.app.devices = Some(vec![Device { serial: "rapps-test-no-such-phone".into(), state: State::Offline, model: None }]);
+        w.app.devices.as_mut().unwrap()[0].state = State::Ready;
+        w.frame(vec![]);
+        let row = find(&w.shapes, "com.example.app003").unwrap();
+        w.frame(vec![Event::PointerMoved(row)]);
+        for down in [true, false, true, false] {
+            w.button(row, down);
+        }
+        assert_eq!(w.app.work.as_ref().unwrap().app.package, "com.example.app003");
+        w.frame(vec![]);
+        assert!(find(&w.shapes, "디컴파일").is_some());
+        w.key(egui::Key::Escape);
+        assert!(w.app.work.is_none());
+        assert!(find(&w.shapes, "com.example.app003").is_some(), "back at the list");
+    }
+
+    #[test]
+    fn removing_asks_first() {
+        let mut w = Win::with_work(None);
+        w.click("삭제");
+        assert!(w.app.work.as_ref().unwrap().confirm && w.app.job.is_none());
+        w.click("취소");
+        assert!(!w.app.work.as_ref().unwrap().confirm && w.app.job.is_none());
+        w.click("삭제");
+        w.key(egui::Key::Escape);
+        assert!(w.app.work.as_ref().is_some_and(|w| !w.confirm), "Esc closes the question, not the workspace");
+        assert!(w.app.job.is_none());
+        // While something runs, nothing else can start
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default() });
+        w.click("삭제");
+        w.click("설치");
+        assert!(!w.app.work.as_ref().unwrap().confirm && w.app.install_on.is_none());
+        w.app.job = None;
+        w.click("설치");
+        assert_eq!(w.app.install_on.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn workspace_follows_the_phone() {
+        let mut w = Win::with_work(Some(work::How::Su));
+        assert!(find(&w.shapes, "/data/user/10/com.example.app003").is_some());
+        let id = w.app.load_id.load(Ordering::Relaxed);
+        let mut left = w.app.apps.clone();
+        w.app.tx.send(Msg::Apps(id, Ok(left.clone()))).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.work.as_ref().unwrap().access.is_some(), "unchanged");
+        left.remove(3);
+        w.app.tx.send(Msg::Apps(id, Ok(left))).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.work.is_none(), "removed");
+        let mut w = Win::with_work(None);
+        w.app.tx.send(Msg::Devices(vec![])).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.work.is_none(), "unplugged");
     }
 
     #[test]

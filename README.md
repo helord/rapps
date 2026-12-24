@@ -1,6 +1,6 @@
 # rapps
 
-USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 Windows 프로그램. 화면은 [rhex](https://github.com/helord/rhex)의 테마를 씁니다.
+USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 Windows·macOS 프로그램. 화면은 [rhex](https://github.com/helord/rhex)의 테마를 씁니다.
 
 - 폰 연결·해제·USB 디버깅 허용을 실시간으로 표시
 - 전체 / 설치한 앱 / 시스템 필터, 패키지 이름 검색
@@ -21,6 +21,17 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
     - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
   - **데이터 폴더 콘솔**: 앱의 데이터 폴더에서 `adb shell` 열기. root 권한이 있거나 디버그용 앱이어야 함. 현재 사용자가 0번이면 `/data/data`, 아니면 `/data/user/번호` 아래 폴더
   - **APK 폴더 콘솔**: APK가 있는 폴더(`/data/app` 등)에서 `adb shell` 열기
+
+## macOS에서 다른 점
+
+- 설정, 서명 키, 작업 폴더, 임시 파일은 `~/Library/Application Support/rapps`에 저장합니다. 앱 묶음(`rapps.app`) 안에는 쓰지 않습니다. 모두 지우려면 앱과 이 폴더를 함께 지우세요. 작업 폴더 위치는 설정에서 바꿀 수 있습니다.
+- 새 버전은 `rapps.app`만 바꾸면 됩니다. 작업물과 서명 키는 그대로 남습니다.
+- 글꼴은 macOS에 있는 San Francisco와 Apple SD 산돌고딕 Neo를 씁니다. 앱에 넣어 배포하지는 않으며, 없으면 Pretendard를 씁니다.
+- 단축키: 검색 Cmd+F, 새로 고침 Cmd+R(또는 F5)
+- 콘솔은 `.command` 파일을 여는 기본 터미널에서 열립니다.
+- jadx는 `brew install jadx`로 설치하면 자동으로 찾습니다. 없으면 이 명령을 안내합니다. 직접 지정할 때는 `bin` 폴더의 `jadx-gui` 파일을 고릅니다. 앱에 든 줄인 Java로는 jadx를 실행하지 않으므로 Java가 따로 있어야 합니다.
+- adb와 Java는 Homebrew, `~/Library/Android/sdk`, Android Studio에서도 찾습니다.
+- 개발자 인증서로 서명하지 않았습니다. 다른 Mac에서 내려받아 처음 열 때 막히면 시스템 설정 → 개인정보 보호 및 보안에서 "그래도 열기"를 누르세요.
 
 ## 준비
 
@@ -43,6 +54,16 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File bundle.ps1
 ```
 
+Mac에서는 `cargo build --release`로 `target/release/rapps`가 생기고, 배포용 앱은 다음 명령으로 만듭니다. 결과는 `dist/rapps.app`과 zip이며, 만든 Mac과 같은 종류의 CPU에서 실행됩니다.
+
+```
+./bundle.sh
+```
+
+`--no-java`를 붙이면 Java를 빼고 만듭니다.
+
+PR을 올리면 GitHub Actions가 Windows와 Mac에서 테스트하고 묶음을 만듭니다. 새 버전은 `Cargo.toml`의 버전과 `.github/release-notes.md`를 고쳐 `main`에 합친 뒤 `v0.1.2`처럼 태그를 푸시하면, 두 zip이 붙은 릴리스가 자동으로 생깁니다.
+
 목록은 폰의 현재 사용자 기준이며 보안 폴더와 업무 프로필의 앱은 나오지 않습니다.
 
 합친 APK는 처음 추출할 때 만들어 `data` 폴더에 보관하는 키로 서명합니다(APK Signature Scheme v2, Android 7 이상).
@@ -64,6 +85,7 @@ rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를
 디컴파일하면 rapps 폴더 안에 `work\패키지-버전` 폴더가 생깁니다. 위치는 설정(톱니바퀴)에서 바꿀 수 있습니다. 다시 디컴파일해도 기존 폴더는 덮어쓰지 않습니다.
 
 - `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
+  - 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 `X6~1.xml`처럼 바꿔 저장합니다. 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다.
 - `original`: 폰에 있던 APK 원본
 - `merged.apk`: split APK를 합친 것(split 앱만)
 - `폴더이름-mod.apk`: 컴파일한 결과
@@ -73,8 +95,9 @@ rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를
 1. 설치할 것
    - [Rust](https://rustup.rs) 1.95 이상(MSVC)과 Visual Studio Build Tools의 "C++를 사용한 데스크톱 개발"
    - `bundle.ps1`로 배포판을 만들 때만: JDK 25(Temurin에서 확인)와 Android platform-tools
+   - Mac: Rust와 Xcode Command Line Tools(`xcode-select --install`). `bundle.sh`에는 JDK(`brew install openjdk`, Android Studio에 든 Java로는 안 됨)와 Android platform-tools
 2. 이 저장소를 받아 `cargo run`으로 실행, `cargo test`로 테스트. APKEditor는 `assets`에 들어 있어 따로 받지 않아도 됩니다.
-3. `target`과 `dist`는 저장소에 없습니다. 각각 `cargo build --release`와 `bundle.ps1`로 다시 만듭니다.
+3. `target`과 `dist`는 저장소에 없습니다. 각각 `cargo build --release`와 `bundle.ps1`(Mac은 `bundle.sh`)로 다시 만듭니다.
 
 저장소에 없는 개인 파일은 실행 파일 옆 `data` 폴더에 있습니다. 없어도 새로 만들어집니다. `cargo run`으로 실행하면 `target` 안에 생기므로 `cargo clean`으로 함께 지워집니다.
 
@@ -100,9 +123,12 @@ cargo test phone -- --ignored --nocapture
 | `src/app.rs` | 화면과 화면 테스트 |
 | `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
 | `src/project.rs` | 작업 폴더: 디컴파일과 컴파일(APKEditor 실행) |
+| `src/case.rs` | 대소문자만 다른 파일 이름 구분 |
 | `src/work.rs` | 작업창 기능: 설치, 삭제, 콘솔, jadx 열기 |
 | `src/sign.rs` | APK 서명(v2) |
 | `src/settings.rs` | 열 너비, jadx와 작업 폴더 위치 저장 |
+| `src/os/windows.rs`, `src/os/macos.rs` | OS마다 다른 부분: 콘솔, 폴더 열기, 프로세스, 찾는 위치 |
+| `src/icons.rs` | 화면 아이콘 |
 | `src/theme.rs` | rhex에서 가져온 테마 |
 
 ## 포함된 프로그램
@@ -110,6 +136,8 @@ cargo test phone -- --ignored --nocapture
 [APKEditor](https://github.com/REAndroid/APKEditor) 1.4.9 (Apache License 2.0)가 실행 파일에 들어 있습니다. 배포할 때는 [라이선스](assets/APKEditor-LICENSE.txt)를 함께 넣어 주세요.
 
 화면 글꼴 [Pretendard](https://github.com/orioncactus/pretendard) 1.3.9 (SIL Open Font License 1.1)도 실행 파일에 들어 있습니다. 마찬가지로 [라이선스](assets/Pretendard-LICENSE.txt)를 함께 넣어 주세요.
+
+Mac용에는 아이콘 글꼴 [Phosphor](https://github.com/phosphor-icons/core)도 [egui-phosphor](https://github.com/amPerl/egui-phosphor)를 통해 들어 있습니다(MIT, [라이선스](assets/Phosphor-LICENSE.txt)).
 
 배포판의 `jre` 폴더는 OpenJDK(GPLv2 + Classpath Exception)에서 필요한 모듈만 뽑은 것이며, 라이선스는 `jre\legal`에 있습니다.
 

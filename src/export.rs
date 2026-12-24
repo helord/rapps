@@ -1,17 +1,15 @@
 //! Copies an app's APK files from the phone, as they are or merged into one signed APK.
 //! Merging is done by APKEditor (Apache-2.0), which is built into this program and needs Java.
 
-use crate::{adb, sign};
+use crate::{adb, os, settings, sign};
 use std::fs::File;
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 static APKEDITOR: &[u8] = include_bytes!("../assets/APKEditor-1.4.9.jar");
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -45,7 +43,7 @@ pub struct Done {
     pub note: String,
 }
 
-/// Names come from the phone: keep only what is harmless in a Windows file name.
+/// Names come from the phone: keep only what is harmless in a file name.
 fn safe_name(s: &str) -> String {
     let s: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
     let s = s.trim_matches('.');
@@ -87,7 +85,7 @@ pub fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
 
 pub fn work_folder() -> io::Result<Folder> {
     static N: AtomicU32 = AtomicU32::new(0);
-    let root = crate::settings::home().join("temp");
+    let root = settings::home().join("temp");
     std::fs::create_dir_all(&root)?;
     new_folder(&root, &format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
@@ -96,22 +94,22 @@ pub fn check(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "취소했습니다.")) } else { Ok(()) }
 }
 
-/// java.exe in a `jre` folder next to this program, JAVA_HOME, PATH, or Android Studio.
+/// java in a `jre` folder next to this program, else one installed on this PC.
 pub fn find_java() -> Option<PathBuf> {
+    Some(settings::program().join("jre").join("bin").join(os::JAVA)).filter(|p| p.is_file()).or_else(installed_java)
+}
+
+/// java in JAVA_HOME, PATH, or Android Studio.
+pub fn installed_java() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(r"jre\bin"))) {
-        dirs.push(d);
-    }
     if let Some(d) = std::env::var_os("JAVA_HOME") {
         dirs.push(PathBuf::from(d).join("bin"));
     }
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
-    if let Some(d) = std::env::var_os("ProgramFiles") {
-        dirs.push(PathBuf::from(d).join(r"Android\Android Studio\jbr\bin"));
-    }
-    dirs.into_iter().map(|d| d.join("java.exe")).find(|p| p.is_file())
+    dirs.extend(os::java_dirs());
+    dirs.into_iter().filter(|d| os::real_java(d)).map(|d| d.join(os::JAVA)).find(|p| p.is_file())
 }
 
 /// Copies the app's APK files into `dir`; returns their names.
@@ -217,7 +215,7 @@ fn reason(text: &str) -> String {
 pub fn run_logged(c: &mut Command, log: &Path, cancel: &AtomicBool) -> io::Result<(bool, String)> {
     let out = File::create(log)?;
     let err = out.try_clone()?;
-    let mut child = c.stdin(Stdio::null()).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW).spawn()?;
+    let mut child = os::no_window(c).stdin(Stdio::null()).stdout(out).stderr(err).spawn()?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;

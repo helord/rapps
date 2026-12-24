@@ -4,13 +4,25 @@
 //! column or `-` for automatic) and the places of jadx-gui (jadx.txt)
 //! and of the project folders (projects.txt), if the user chose one.
 
+use crate::os;
 use std::path::{Path, PathBuf};
 
 pub type Widths = [Option<f32>; 5];
 
 /// The folder this program is in.
-pub fn home() -> PathBuf {
+fn beside() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The folder everything is written to: the one this program is in, except for a Mac app, which
+/// must not change its own bundle.
+pub fn home() -> PathBuf {
+    os::bundle().and_then(|_| os::app_data()).unwrap_or_else(beside)
+}
+
+/// The folder with what comes along with this program (jre, platform-tools).
+pub fn program() -> PathBuf {
+    os::bundle().map(|b| b.join("Contents/Resources")).unwrap_or_else(beside)
 }
 
 pub fn dir() -> PathBuf {
@@ -23,6 +35,7 @@ pub fn path() -> PathBuf {
 
 /// Takes over what earlier versions kept elsewhere on the PC. Only for the packaged program: a
 /// development build's folder is emptied by `cargo clean`.
+#[cfg(windows)]
 pub fn take_over() {
     if !home().join("jre").is_dir() {
         return;
@@ -37,6 +50,7 @@ pub fn take_over() {
     drop_copies(&std::env::temp_dir().join("rapps-decompile"));
 }
 
+#[cfg(any(windows, test))]
 fn take_settings(old: &Path, new: &Path) {
     // The key and its certificate only work together, and an existing pair is never replaced
     for group in [&["signing-key.der", "signing-cert.der"][..], &["columns.txt"], &["jadx.txt"], &["projects.txt"]] {
@@ -56,6 +70,7 @@ fn take_settings(old: &Path, new: &Path) {
     let _ = std::fs::remove_dir(old);
 }
 
+#[cfg(any(windows, test))]
 fn take_projects(old: &Path, new: &Path) {
     for d in std::fs::read_dir(old).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("project.txt").is_file()) {
         let to = new.join(d.file_name().unwrap_or_default());
@@ -68,6 +83,7 @@ fn take_projects(old: &Path, new: &Path) {
 }
 
 /// Removes the APK copies the first versions made; anything else in there is kept.
+#[cfg(any(windows, test))]
 fn drop_copies(old: &Path) {
     for d in std::fs::read_dir(old).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("source.txt").is_file()) {
         for f in std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()) {

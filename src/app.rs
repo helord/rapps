@@ -56,9 +56,11 @@ pub struct Rapps {
     dark: bool,
     /// Column widths set by the user; `None` = automatic
     widths: [Option<f32>; 5],
-    /// Width that shows each column's longest text (measured once per loaded list)
+    /// Width that shows each column's longest text among the listed apps
     fit: Option<[f32; 5]>,
-    /// Screen x of the first column's left edge and the widths, as last drawn
+    /// The apps `fit` was measured for
+    fit_rows: Vec<usize>,
+    /// Screen x where the first column would be if it scrolled along, and the widths, as last drawn
     drawn: (f32, [f32; 5]),
     /// Where the widths are kept; `None` = not saved
     file: Option<PathBuf>,
@@ -135,6 +137,7 @@ impl Rapps {
             dark,
             widths: file.as_deref().map(|f| settings::load(f, MIN_COL)).unwrap_or_default(),
             fit: None,
+            fit_rows: Vec::new(),
             drawn: (0.0, [0.0; 5]),
             file,
             wanted: None,
@@ -444,12 +447,16 @@ impl Rapps {
 
     /// The user's widths where set, else wide enough for the text. The package column gives way in
     /// a small window, and the last column fills what is left over.
-    fn column_widths(&mut self, ui: &Ui, view: f32) -> [f32; 5] {
+    fn column_widths(&mut self, ui: &Ui, view: f32, shown: &[usize]) -> [f32; 5] {
+        if self.fit_rows != shown {
+            self.fit = None;
+            self.fit_rows = shown.to_vec();
+        }
         let fit = *self.fit.get_or_insert_with(|| {
             let width = |s: &str, f: FontId| ui.painter().layout_no_wrap(s.to_string(), f, egui::Color32::WHITE).size().x;
             // Fixed-width font: the longest text is the widest
-            let longest = |f: fn(&App) -> &str| width(self.apps.iter().map(f).max_by_key(|s| s.len()).unwrap_or(""), mono());
-            let widest = |f: fn(&App) -> &str| self.apps.iter().map(|a| width(f(a), ui_font())).fold(0.0, f32::max);
+            let longest = |f: fn(&App) -> &str| width(shown.iter().map(|&i| f(&self.apps[i])).max_by_key(|s| s.len()).unwrap_or(""), mono());
+            let widest = |f: fn(&App) -> &str| shown.iter().map(|&i| width(f(&self.apps[i]), ui_font())).fold(0.0, f32::max);
             let text = [longest(|a| &a.package), widest(|a| kind(a, &theme::DARK).0), longest(|a| a.version_code.as_deref().unwrap_or("-")), widest(installer), longest(|a| &a.path)];
             std::array::from_fn(|i| (text[i].max(width(COLS[i], ui_font())) + 2.0 * PAD + 2.0).ceil())
         });
@@ -457,6 +464,8 @@ impl Rapps {
         if self.widths[0].is_none() {
             w[0] = w[0].min((view * 0.4).max(160.0));
         }
+        // This column does not scroll: always leave room for the others
+        w[0] = w[0].min((view * 0.6).max(MIN_COL));
         if self.widths[4].is_none() {
             w[4] = w[4].max(view - w[..4].iter().sum::<f32>());
         }
@@ -470,12 +479,13 @@ impl Rapps {
     }
 
     /// Column titles, with a handle on every column's right edge: drag to resize, double-click to
-    /// fit the longest text.
+    /// fit the longest text. The first column stays put while the others scroll under it.
     fn header(&mut self, ui: &mut Ui, head: egui::Rect, left: f32, w: &[f32; 5]) {
         let t = theme::tokens(self.dark);
         let clip = head.intersect(ui.clip_rect());
         ui.painter().rect_filled(head, 0.0, t.faint);
         ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, t.border));
+        let fixed = head.left() + w[0];
         ui.scope(|ui| {
             ui.set_clip_rect(clip);
             let row = egui::Rect::from_x_y_ranges(left..=left + w.iter().sum::<f32>(), head.y_range());
@@ -486,8 +496,15 @@ impl Rapps {
                     save = true;
                 }
             });
-            let mut x = left;
-            for i in 0..COLS.len() {
+            // The first column last, so its handle wins over one scrolled next to it
+            for i in (0..COLS.len()).rev() {
+                let (row, x) = if i == 0 {
+                    ui.set_clip_rect(clip);
+                    (row.translate(vec2(head.left() - left, 0.0)), head.left())
+                } else {
+                    ui.set_clip_rect(clip.with_min_x(clip.left().max(fixed)));
+                    (row, left + w[..i].iter().sum::<f32>())
+                };
                 cell(ui, row, w, i, COLS[i], FontId::proportional(12.5), t.text_weak);
                 let edge = x + w[i];
                 let grip = egui::Rect::from_x_y_ranges(edge - 6.0..=edge + 5.0, head.y_range());
@@ -502,7 +519,6 @@ impl Rapps {
                     self.widths[i] = Some((p.x - x).max(MIN_COL));
                 }
                 save |= r.drag_stopped();
-                x = edge;
             }
             if save {
                 self.save_widths();
@@ -530,12 +546,14 @@ impl Rapps {
         ui.spacing_mut().item_spacing.y = 0.0;
         // Solid bars: always visible when there is more to see, and never on top of the text
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        // They say enough; the fade would also dim the column that stays put
+        ui.spacing_mut().scroll.fade.strength = 0.0;
         let bars = &mut ui.visuals_mut().widgets;
         bars.inactive.bg_fill = t.text_weak.gamma_multiply(0.6);
         bars.hovered.bg_fill = t.text_weak;
         bars.active.bg_fill = t.accent;
         let view = ui.available_width() - ui.spacing().scroll.allocated_width();
-        let w = self.column_widths(ui, view);
+        let w = self.column_widths(ui, view, shown);
         let total: f32 = w.iter().sum();
         let row_w = total.max(view);
 
@@ -544,7 +562,10 @@ impl Rapps {
         let mut copy = None;
         let mut wanted = None;
         let (busy, ready) = (self.job.is_some(), self.ready());
+        // Taken from the rows themselves: the offset reported afterwards may already be the next frame's
+        let mut left = head.left();
         let out = egui::ScrollArea::both().auto_shrink(false).show_rows(ui, H, shown.len(), |ui, range| {
+            left = ui.max_rect().left();
             for n in range {
                 let a = &self.apps[shown[n]];
                 let (rect, resp) = ui.allocate_exact_size(vec2(row_w, H), Sense::click());
@@ -562,11 +583,14 @@ impl Rapps {
                 ui.painter().rect_filled(rect, 0.0, fill);
                 let main = if a.disabled { t.text_weak } else { t.text };
                 let (kind, color) = kind(a, t);
-                cell(ui, rect, &w, 0, &a.package, mono(), main);
                 cell(ui, rect, &w, 1, kind, ui_font(), color);
                 cell(ui, rect, &w, 2, a.version_code.as_deref().unwrap_or("-"), mono(), main);
                 cell(ui, rect, &w, 3, installer(a), ui_font(), t.text_weak);
                 cell(ui, rect, &w, 4, &a.path, mono(), t.text_weak);
+                // The package name stays in view, on top of what scrolls under it
+                let fixed = egui::Rect::from_min_size(egui::pos2(head.left(), rect.top()), vec2(w[0], H));
+                ui.painter().rect_filled(fixed, 0.0, fill);
+                cell(ui, fixed, &w, 0, &a.package, mono(), main);
                 if resp.clicked() || resp.secondary_clicked() {
                     self.row = Some(a.package.clone());
                 }
@@ -602,8 +626,10 @@ impl Rapps {
         if wanted.is_some() {
             self.wanted = wanted;
         }
-        let left = head.left() - out.state.clamped_offset().x;
         self.drawn = (left, w);
+        if left < head.left() {
+            ui.painter().vline(head.left() + w[0] - 1.0, out.inner_rect.y_range(), Stroke::new(1.0, t.border));
+        }
         self.header(ui, head, left, &w);
         if let Some(c) = copy {
             let note = format!("복사함: {c}");
@@ -944,6 +970,39 @@ mod tests {
             w.frame(vec![]);
         }
         assert!((start - w.app.drawn.0 - 150.0).abs() < 2.0, "header follows the rows: {start} -> {}", w.app.drawn.0);
+        for text in ["com.example.app003", COLS[0]] {
+            assert!(find(&w.shapes, text).unwrap().x > start, "{text} stays in view");
+        }
+        // Its handle still sits on its edge and starts from its real width
+        let before = w.app.drawn.1[0];
+        let g = pos2(start + before, 55.0);
+        w.frame(vec![Event::PointerMoved(g)]);
+        w.button(g, true);
+        w.frame(vec![Event::PointerMoved(g + vec2(40.0, 0.0))]);
+        w.button(g + vec2(40.0, 0.0), false);
+        w.frame(vec![]);
+        assert!((w.app.drawn.1[0] - before - 40.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn columns_fit_the_listed_apps() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        w.app.apps[7].path = "/short.apk".into();
+        w.app.search = "app007".into();
+        w.frame(vec![]);
+        let fits = w.app.drawn.0 + w.app.drawn.1.iter().sum::<f32>();
+        assert!(fits <= 1100.0, "long paths that are not listed do not matter: {fits}");
+        w.app.search.clear();
+        w.frame(vec![]);
+        assert!(w.app.drawn.1.iter().sum::<f32>() > 1100.0);
+    }
+
+    #[test]
+    fn the_fixed_column_leaves_room() {
+        let mut w = Win::new(vec2(480.0, 400.0));
+        w.app.widths[0] = Some(2000.0);
+        w.frame(vec![]);
+        assert!(w.app.drawn.1[0] < 480.0 * 0.61);
     }
 
     #[test]

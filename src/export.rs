@@ -1,0 +1,254 @@
+//! Copies an app's APK files from the phone, as they are or merged into one signed APK.
+//! Merging is done by APKEditor (Apache-2.0), which is built into this program and needs Java.
+
+use crate::{adb, sign};
+use std::fs::File;
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+
+static APKEDITOR: &[u8] = include_bytes!("../assets/APKEditor-1.4.9.jar");
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Original,
+    Single,
+}
+
+/// What to export, fixed when the menu item is clicked.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub kind: Kind,
+    pub serial: String,
+    pub package: String,
+    pub version: Option<String>,
+}
+
+impl Request {
+    /// File name without extension.
+    pub fn stem(&self) -> String {
+        let p = safe_name(&self.package);
+        match &self.version {
+            Some(v) => format!("{p}-{}", safe_name(v)),
+            None => p,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Done {
+    pub path: PathBuf,
+    pub note: String,
+}
+
+/// Names come from the phone: keep only what is harmless in a Windows file name.
+fn safe_name(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    let s = s.trim_matches('.');
+    if s.is_empty() { "app".to_string() } else { s.to_string() }
+}
+
+/// Removes a folder of ours when dropped, unless it was kept.
+struct Folder(Option<PathBuf>);
+
+impl Folder {
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap()
+    }
+    fn keep(mut self) -> PathBuf {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// Creates `dir/name`, or `dir/name (2)` and so on: never touches what is already there.
+fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
+    for n in 1..1000 {
+        let p = dir.join(if n == 1 { name.to_string() } else { format!("{name} ({n})") });
+        match std::fs::create_dir(&p) {
+            Ok(()) => return Ok(Folder(Some(p))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("같은 이름의 폴더가 너무 많습니다."))
+}
+
+fn work_folder() -> io::Result<Folder> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    new_folder(&std::env::temp_dir(), &format!("rapps-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
+fn check(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "취소했습니다.")) } else { Ok(()) }
+}
+
+/// java.exe in a `jre` folder next to this program, JAVA_HOME, PATH, or Android Studio.
+pub fn find_java() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(r"jre\bin"))) {
+        dirs.push(d);
+    }
+    if let Some(d) = std::env::var_os("JAVA_HOME") {
+        dirs.push(PathBuf::from(d).join("bin"));
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    if let Some(d) = std::env::var_os("ProgramFiles") {
+        dirs.push(PathBuf::from(d).join(r"Android\Android Studio\jbr\bin"));
+    }
+    dirs.into_iter().map(|d| d.join("java.exe")).find(|p| p.is_file())
+}
+
+/// Copies the app's APK files into `dir`; returns their names.
+fn pull_all(r: &Request, remote: &[String], dir: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (i, path) in remote.iter().enumerate() {
+        let name = safe_name(path.rsplit('/').next().unwrap_or(path));
+        let to = dir.join(&name);
+        if out.contains(&to) {
+            return Err(io::Error::other(format!("같은 이름의 APK가 두 개 있습니다: {name}")));
+        }
+        let mut shown = u64::MAX;
+        adb::pull(&r.serial, path, &mut File::create(&to)?, |done, total| {
+            let pct = if total == 0 { 0 } else { done * 100 / total };
+            if pct != shown {
+                shown = pct;
+                step(format!("복사 중 {}/{} · {name} {pct}%", i + 1, remote.len()));
+            }
+            check(cancel)
+        })?;
+        out.push(to);
+    }
+    Ok(out)
+}
+
+/// Runs the export. `dest` is a folder for `Original` and the file to write for `Single`.
+pub fn run(r: &Request, dest: &Path, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Done> {
+    step("APK 위치 확인 중".to_string());
+    let remote = adb::apk_paths(&r.serial, &r.package)?;
+    if r.kind == Kind::Original {
+        let folder = new_folder(dest, &r.stem())?;
+        pull_all(r, &remote, folder.path(), cancel, step)?;
+        let note = if remote.len() == 1 { "APK 1개를 원본 그대로 저장했습니다.".to_string() } else { format!("APK {}개를 원본 그대로 저장했습니다. 설치할 때는 adb install-multiple로 모두 함께 설치하세요.", remote.len()) };
+        return Ok(Done { path: folder.keep(), note });
+    }
+
+    let work = work_folder()?;
+    let input = work.path().join("in");
+    std::fs::create_dir(&input)?;
+    if remote.len() == 1 {
+        let files = pull_all(r, &remote, &input, cancel, step)?;
+        put(&files[0], dest)?;
+        return Ok(Done { path: dest.to_path_buf(), note: "원래 APK가 하나인 앱이라 원본 그대로 저장했습니다. 서명도 원본입니다.".to_string() });
+    }
+    let java = find_java().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "단일 APK로 합치려면 Java가 필요합니다. Java를 설치하거나, 이 프로그램 옆의 jre 폴더에 넣어 주세요. 원본 추출은 Java 없이도 됩니다."))?;
+    pull_all(r, &remote, &input, cancel, step)?;
+    step(format!("APK {}개 합치는 중", remote.len()));
+    merge(&java, work.path(), cancel)?;
+    check(cancel)?;
+    step("서명하는 중".to_string());
+    let merged = work.path().join("out.apk");
+    sign::sign(&merged, &sign::Signer::load(keys)?)?;
+    put(&merged, dest)?;
+    Ok(Done { path: dest.to_path_buf(), note: format!("APK {}개를 하나로 합쳤습니다. 분석용입니다. 서명이 원본과 달라서 금융 앱처럼 무결성을 검사하는 앱은 실행되지 않을 수 있습니다.", remote.len()) })
+}
+
+/// Copies next to `dest` first, so a failed copy leaves an existing file alone.
+fn put(from: &Path, dest: &Path) -> io::Result<()> {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = PathBuf::from(part);
+    let r = std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, dest));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
+/// `work/in/*.apk` to `work/out.apk`. Relative names, so the folder may contain any characters.
+fn merge(java: &Path, work: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    std::fs::write(work.join("apkeditor.jar"), APKEDITOR)?;
+    let log = work.join("log.txt");
+    let out = File::create(&log)?;
+    let err = out.try_clone()?;
+    let mut child = Command::new(java)
+        .args(["-jar", "apkeditor.jar", "m", "-clean-meta", "-i", "in", "-o", "out.apk"])
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if let Err(e) = check(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if status.success() && work.join("out.apk").is_file() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    Err(io::Error::other(format!("APK를 합치지 못했습니다.\n{}", lines[lines.len().saturating_sub(6)..].join("\n"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_from_the_phone_cannot_leave_the_folder() {
+        for bad in ["..", "..\\..\\x", "C:evil", "a/b", ""] {
+            let s = safe_name(bad);
+            assert!(!s.is_empty() && !s.starts_with('.') && !s.contains(['\\', '/', ':']), "{bad} -> {s}");
+        }
+        assert_eq!(safe_name("split_config.arm64_v8a.apk"), "split_config.arm64_v8a.apk");
+    }
+
+    #[test]
+    fn folders_are_never_reused() {
+        let w = work_folder().unwrap();
+        let a = new_folder(w.path(), "x").unwrap().keep();
+        let b = new_folder(w.path(), "x").unwrap();
+        assert!(a.ends_with("x") && b.path().ends_with("x (2)"));
+        let gone = b.path().to_path_buf();
+        drop(b);
+        assert!(!gone.exists() && a.exists());
+    }
+
+    /// With a real phone: RAPPS_SERIAL, RAPPS_PACKAGE and RAPPS_OUT (a folder), then
+    /// `cargo test phone -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn phone() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let out = PathBuf::from(v("RAPPS_OUT"));
+        for p in v("RAPPS_PACKAGE").split(',') {
+            for kind in [Kind::Original, Kind::Single] {
+                let r = Request { kind, serial: v("RAPPS_SERIAL"), package: p.to_string(), version: None };
+                let dest = if kind == Kind::Original { out.clone() } else { out.join(format!("{p}-merged.apk")) };
+                let d = run(&r, &dest, &out.join("keys"), &AtomicBool::new(false), &|_| {}).unwrap();
+                println!("{p} {kind:?}: {} | {}", d.path.display(), d.note);
+            }
+        }
+    }
+}

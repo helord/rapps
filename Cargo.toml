@@ -1,0 +1,24 @@
+[package]
+name = "rapps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Shows the apps installed on a connected Android phone (over adb)"
+
+[dependencies]
+# Same UI stack as rhex: egui drawn with Direct3D 12 (WARP software renderer as fallback)
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "system_fonts", "wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+egui = "0.38"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+rfd = "0.18"
+ring = "0.17"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+[profile.release.package."*"]
+opt-level = "s"

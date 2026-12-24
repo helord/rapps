@@ -1,0 +1,892 @@
+//! The window: toolbar on top, phones on the left, the app list in the middle, status bar below.
+
+use crate::adb::{self, App, Device, State};
+use crate::export::{self, Kind, Request};
+use crate::settings;
+use crate::theme;
+use egui::{Align, Align2, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+enum Msg {
+    Devices(Vec<Device>),
+    AdbError(String),
+    /// Result of load number `.0` (older loads are ignored)
+    Apps(u64, Result<Vec<App>, String>),
+    /// What the running export is doing
+    Step(String),
+    /// The export ended; `None` when no place was chosen or it was cancelled
+    Exported(Option<Result<export::Done, String>>),
+}
+
+struct Job {
+    text: String,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    User,
+    System,
+}
+
+pub struct Rapps {
+    ctx: egui::Context,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    /// `None` until adb has answered for the first time
+    devices: Option<Vec<Device>>,
+    adb_error: Option<String>,
+    /// Serial of the phone whose apps are shown
+    selected: Option<String>,
+    /// The user clicked that phone, so it stays selected for as long as it is connected
+    picked: bool,
+    apps: Vec<App>,
+    apps_error: Option<String>,
+    loading: bool,
+    load_id: Arc<AtomicU64>,
+    filter: Filter,
+    search: String,
+    row: Option<String>,
+    note: String,
+    dark: bool,
+    /// Column widths set by the user; `None` = automatic
+    widths: [Option<f32>; 5],
+    /// Width that shows each column's longest text (measured once per loaded list)
+    fit: Option<[f32; 5]>,
+    /// Screen x of the first column's left edge and the widths, as last drawn
+    drawn: (f32, [f32; 5]),
+    /// Where the widths are kept; `None` = not saved
+    file: Option<PathBuf>,
+    /// Export chosen in the menu, started once the window is at hand for the file dialog
+    wanted: Option<Request>,
+    job: Option<Job>,
+    result: Option<Result<export::Done, String>>,
+}
+
+const COLS: [&str; 5] = ["패키지", "종류", "버전 코드", "설치한 곳", "APK 위치"];
+const MIN_COL: f32 = 48.0;
+/// Space left and right of the text in a cell
+const PAD: f32 = 10.0;
+/// Below this window width the search box gets its own line and a lone phone's panel is hidden
+const NARROW: f32 = 640.0;
+
+fn mono() -> FontId {
+    FontId::monospace(13.0)
+}
+
+fn ui_font() -> FontId {
+    FontId::proportional(13.0)
+}
+
+impl Rapps {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let app = Self::idle(ctx, settings::path());
+        let (t, c) = (app.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let send = |m| {
+                let ok = t.send(m).is_ok();
+                c.request_repaint();
+                ok
+            };
+            loop {
+                let e = adb::track(|d| {
+                    send(Msg::Devices(d));
+                });
+                if !send(Msg::AdbError(e.to_string())) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        app
+    }
+
+    /// The window without the thread that watches adb.
+    fn idle(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
+        let (tx, rx) = channel();
+        let dark = ctx.system_theme() != Some(egui::Theme::Light);
+        theme::apply(ctx, dark);
+        Rapps {
+            ctx: ctx.clone(),
+            tx,
+            rx,
+            devices: None,
+            adb_error: None,
+            selected: None,
+            picked: false,
+            apps: Vec::new(),
+            apps_error: None,
+            loading: false,
+            load_id: Arc::new(AtomicU64::new(0)),
+            filter: Filter::All,
+            search: String::new(),
+            row: None,
+            note: String::new(),
+            dark,
+            widths: file.as_deref().map(|f| settings::load(f, MIN_COL)).unwrap_or_default(),
+            fit: None,
+            drawn: (0.0, [0.0; 5]),
+            file,
+            wanted: None,
+            job: None,
+            result: None,
+        }
+    }
+
+    fn device(&self) -> Option<&Device> {
+        let s = self.selected.as_ref()?;
+        self.devices.as_ref()?.iter().find(|d| &d.serial == s)
+    }
+
+    fn ready(&self) -> bool {
+        self.device().is_some_and(|d| d.state == State::Ready)
+    }
+
+    /// Forgets the shown list and any load still running.
+    fn clear(&mut self) {
+        self.load_id.fetch_add(1, Ordering::Relaxed);
+        self.loading = false;
+        self.apps.clear();
+        self.apps_error = None;
+        self.row = None;
+        self.note.clear();
+    }
+
+    fn select(&mut self, serial: Option<String>) {
+        self.clear();
+        self.selected = serial;
+        if self.ready() {
+            self.load();
+        }
+    }
+
+    fn load(&mut self) {
+        let Some(serial) = self.selected.clone() else { return };
+        let id = self.load_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.loading = true;
+        self.apps_error = None;
+        self.note.clear();
+        let (tx, ctx, cur) = (self.tx.clone(), self.ctx.clone(), self.load_id.clone());
+        std::thread::spawn(move || {
+            let mut r = adb::list_apps(&serial);
+            // A phone that is still booting shows up in adb before its package service runs
+            for _ in 0..30 {
+                let booting = r.as_ref().is_err_and(|e| e.to_string().contains("Can't find service"));
+                if !booting || cur.load(Ordering::Relaxed) != id {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                r = adb::list_apps(&serial);
+            }
+            let _ = tx.send(Msg::Apps(id, r.map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn on_devices(&mut self, new: Vec<Device>) {
+        let was_ready = self.ready();
+        self.adb_error = None;
+        self.devices = Some(new);
+        self.picked &= self.device().is_some();
+        let next = choose(self.devices.as_deref().unwrap_or_default(), self.selected.as_deref(), self.picked);
+        if next != self.selected {
+            self.select(next);
+        } else if self.ready() != was_ready {
+            // The phone was allowed, or dropped to offline / unauthorized
+            self.select(self.selected.clone());
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Devices(d) => self.on_devices(d),
+                Msg::AdbError(e) => {
+                    self.adb_error = Some(e);
+                    self.devices = None;
+                    self.select(None);
+                }
+                Msg::Step(s) => {
+                    if let Some(j) = &mut self.job {
+                        j.text = s;
+                    }
+                }
+                Msg::Exported(r) => {
+                    self.job = None;
+                    self.result = r;
+                }
+                Msg::Apps(id, r) => {
+                    if id != self.load_id.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.loading = false;
+                    match r {
+                        Ok(a) => {
+                            self.apps = a;
+                            self.fit = None;
+                        }
+                        Err(e) => {
+                            self.apps.clear();
+                            self.apps_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks where to save, then exports, both away from the UI thread.
+    fn export(&mut self, r: Request, dialog: rfd::FileDialog) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job { text: "저장할 위치 선택 중".to_string(), cancel: cancel.clone() });
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let send = |m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let dest = match r.kind {
+                Kind::Original => dialog.set_title("원본 APK를 저장할 폴더 선택").pick_folder(),
+                Kind::Single => dialog.set_title("단일 APK 저장").add_filter("APK", &["apk"]).set_file_name(format!("{}-single.apk", r.stem())).save_file(),
+            };
+            let Some(dest) = dest else { return send(Msg::Exported(None)) };
+            let keys = settings::dir().unwrap_or_else(std::env::temp_dir);
+            let out = export::run(&r, &dest, &keys, &cancel, &|s| send(Msg::Step(s)));
+            send(Msg::Exported(if cancel.load(Ordering::Relaxed) && out.is_err() { None } else { Some(out.map_err(|e| e.to_string())) }));
+        });
+    }
+
+    fn result_dialog(&mut self) {
+        let Some(r) = &self.result else { return };
+        let t = theme::tokens(self.dark);
+        let mut close = false;
+        let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
+        let modal = egui::Modal::new(egui::Id::unique("export result")).frame(frame).show(&self.ctx, |ui| {
+            ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 460.0));
+            let title = if r.is_ok() { "APK 추출 완료" } else { "APK를 추출하지 못했습니다" };
+            ui.label(RichText::new(title).size(16.0).strong());
+            ui.add_space(8.0);
+            match r {
+                Ok(d) => {
+                    ui.add(egui::Label::new(&d.note).wrap());
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(d.path.display().to_string()).color(t.text_weak)).wrap());
+                }
+                Err(e) => {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap()));
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if let Ok(d) = r {
+                    if ui.button("폴더 열기").clicked() {
+                        show_in_explorer(&d.path);
+                        close = true;
+                    }
+                }
+                close |= ui.button("닫기").clicked();
+            });
+        });
+        if close || modal.should_close() {
+            self.result = None;
+        }
+    }
+
+    fn copy(&mut self, text: String, note: String) {
+        self.ctx.copy_text(text);
+        self.note = note;
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        let q = self.search.trim().to_lowercase();
+        let hit = |a: &App| match self.filter {
+            Filter::All => true,
+            Filter::User => !a.system,
+            Filter::System => a.system,
+        } && (q.is_empty() || a.package.to_lowercase().contains(&q));
+        (0..self.apps.len()).filter(|&i| hit(&self.apps[i])).collect()
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, width: f32) {
+        let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("패키지 이름 검색 (Ctrl+F)").desired_width(width).margin(Margin::symmetric(6, 4)));
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            r.request_focus();
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, shown: &[usize], narrow: bool) {
+        let big = |g: &str| theme::icon_button(g, 16.0).min_size(vec2(32.0, 28.0));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let can = self.ready() && !self.loading;
+            let refresh = ui.add_enabled(can, big("\u{E72C}")).on_hover_text("새로 고침 (F5)");
+            if refresh.clicked() || (can && ui.input(|i| i.key_pressed(egui::Key::F5))) {
+                self.load();
+            }
+            if ui.add_enabled(!shown.is_empty(), big("\u{E8C8}")).on_hover_text("보이는 목록을 모두 복사").clicked() {
+                let text = shown.iter().map(|&i| self.apps[i].package.as_str()).collect::<Vec<_>>().join("\r\n");
+                self.copy(text, format!("{}개 복사함", shown.len()));
+            }
+            ui.add_space(6.0);
+            let sys = self.apps.iter().filter(|a| a.system).count();
+            let labels = [format!("전체 {}", self.apps.len()), format!("설치한 앱 {}", self.apps.len() - sys), format!("시스템 {sys}")];
+            theme::segmented(ui, &mut self.filter, &[(Filter::All, &labels[0]), (Filter::User, &labels[1]), (Filter::System, &labels[2])]);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (icon, tip) = if self.dark { ("\u{E706}", "밝은 테마") } else { ("\u{E708}", "어두운 테마") };
+                if ui.add(big(icon)).on_hover_text(tip).clicked() {
+                    self.dark = !self.dark;
+                    theme::apply(&self.ctx, self.dark);
+                }
+                if !narrow {
+                    let w = (ui.available_width() - 24.0).clamp(80.0, 320.0);
+                    self.search_box(ui, w);
+                }
+            });
+        });
+        if narrow {
+            self.search_box(ui, f32::INFINITY);
+        }
+    }
+
+    fn device_panel(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(self.dark);
+        ui.add_space(4.0);
+        ui.label(RichText::new("연결된 기기").color(t.text_weak));
+        ui.add_space(4.0);
+        let list = self.devices.clone().unwrap_or_default();
+        if list.is_empty() {
+            ui.label(RichText::new("없음").color(t.text_weak));
+        }
+        let mut pick = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for d in &list {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                let on = self.selected.as_ref() == Some(&d.serial);
+                if on || resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, if on { t.accent_bg } else { t.control });
+                }
+                let (color, state) = look(d, t);
+                let p = ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0)));
+                p.circle_filled(rect.left_top() + vec2(14.0, 15.0), 4.0, color);
+                p.text(rect.left_top() + vec2(26.0, 15.0), Align2::LEFT_CENTER, d.name(), FontId::proportional(13.5), t.text);
+                p.text(rect.left_top() + vec2(26.0, 33.0), Align2::LEFT_CENTER, format!("{state} · {}", d.serial), FontId::proportional(11.5), t.text_weak);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} {state} {}", d.name(), d.serial)));
+                if resp.clicked() {
+                    self.picked = true;
+                    if !on {
+                        pick = Some(d.serial.clone());
+                    }
+                }
+            }
+        });
+        if pick.is_some() {
+            self.select(pick);
+        }
+    }
+
+    /// What to show instead of the list: (title, explanation, spinner).
+    fn placeholder(&self, shown: usize) -> Option<(String, String, bool)> {
+        let s = |a: &str, b: &str, spin| Some((a.to_string(), b.to_string(), spin));
+        if let Some(e) = &self.adb_error {
+            return s("adb에 연결할 수 없습니다", &format!("{e}\n2초마다 다시 시도합니다."), false);
+        }
+        if self.devices.is_none() {
+            return s("adb 시작 중", "", true);
+        }
+        let Some(d) = self.device() else {
+            return s("Android 폰을 연결해 주세요", "USB 케이블로 연결하고, 폰의 개발자 옵션에서 USB 디버깅을 켜 주세요.\n연결되면 자동으로 목록을 불러옵니다.", false);
+        };
+        match &d.state {
+            State::Ready => {}
+            State::Unauthorized => return s("폰에서 USB 디버깅을 허용해 주세요", "폰 화면의 \"USB 디버깅을 허용하시겠습니까?\" 창에서 허용을 누르면 바로 이어집니다.", false),
+            State::Offline => return s("폰이 응답하지 않습니다", "잠시 기다리거나 케이블을 다시 꽂아 주세요.", false),
+            State::Other(o) => return s("이 상태에서는 앱 목록을 볼 수 없습니다", &format!("기기 상태: {o}"), false),
+        }
+        if let Some(e) = &self.apps_error {
+            return s("앱 목록을 가져오지 못했습니다", &format!("{e}\nF5를 눌러 다시 시도하세요."), false);
+        }
+        if self.apps.is_empty() && self.loading {
+            return s("앱 목록을 불러오는 중", "", true);
+        }
+        if shown == 0 {
+            return s("조건에 맞는 앱이 없습니다", "", false);
+        }
+        None
+    }
+
+    /// The user's widths where set, else wide enough for the text. The package column gives way in
+    /// a small window, and the last column fills what is left over.
+    fn column_widths(&mut self, ui: &Ui, view: f32) -> [f32; 5] {
+        let fit = *self.fit.get_or_insert_with(|| {
+            let width = |s: &str, f: FontId| ui.painter().layout_no_wrap(s.to_string(), f, egui::Color32::WHITE).size().x;
+            // Fixed-width font: the longest text is the widest
+            let longest = |f: fn(&App) -> &str| width(self.apps.iter().map(f).max_by_key(|s| s.len()).unwrap_or(""), mono());
+            let widest = |f: fn(&App) -> &str| self.apps.iter().map(|a| width(f(a), ui_font())).fold(0.0, f32::max);
+            let text = [longest(|a| &a.package), widest(|a| kind(a, &theme::DARK).0), longest(|a| a.version_code.as_deref().unwrap_or("-")), widest(installer), longest(|a| &a.path)];
+            std::array::from_fn(|i| (text[i].max(width(COLS[i], ui_font())) + 2.0 * PAD + 2.0).ceil())
+        });
+        let mut w: [f32; 5] = std::array::from_fn(|i| self.widths[i].unwrap_or(fit[i]));
+        if self.widths[0].is_none() {
+            w[0] = w[0].min((view * 0.4).max(160.0));
+        }
+        if self.widths[4].is_none() {
+            w[4] = w[4].max(view - w[..4].iter().sum::<f32>());
+        }
+        w
+    }
+
+    fn save_widths(&mut self) {
+        if let Some(e) = self.file.as_deref().and_then(|f| settings::save(f, &self.widths).err()) {
+            self.note = format!("열 너비를 저장하지 못했습니다: {e}");
+        }
+    }
+
+    /// Column titles, with a handle on every column's right edge: drag to resize, double-click to
+    /// fit the longest text.
+    fn header(&mut self, ui: &mut Ui, head: egui::Rect, left: f32, w: &[f32; 5]) {
+        let t = theme::tokens(self.dark);
+        let clip = head.intersect(ui.clip_rect());
+        ui.painter().rect_filled(head, 0.0, t.faint);
+        ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, t.border));
+        ui.scope(|ui| {
+            ui.set_clip_rect(clip);
+            let row = egui::Rect::from_x_y_ranges(left..=left + w.iter().sum::<f32>(), head.y_range());
+            let mut save = false;
+            ui.interact(clip, ui.scope_id().with("header"), Sense::click()).context_menu(|ui| {
+                if ui.button("열 너비 자동으로 되돌리기").clicked() {
+                    self.widths = [None; 5];
+                    save = true;
+                }
+            });
+            let mut x = left;
+            for i in 0..COLS.len() {
+                cell(ui, row, w, i, COLS[i], FontId::proportional(12.5), t.text_weak);
+                let edge = x + w[i];
+                let grip = egui::Rect::from_x_y_ranges(edge - 6.0..=edge + 5.0, head.y_range());
+                let r = ui.interact(grip, ui.scope_id().with(("column", i)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                let active = r.hovered() || r.dragged();
+                let line = Stroke::new(if active { 2.0 } else { 1.0 }, if active { t.accent } else { t.border });
+                ui.painter().vline(edge - 1.0, head.y_range().shrink(if active { 0.0 } else { 6.0 }), line);
+                if r.double_clicked() {
+                    self.widths[i] = self.fit.map(|f| f[i]);
+                    save = true;
+                } else if let (true, Some(p)) = (r.dragged(), r.interact_pointer_pos()) {
+                    self.widths[i] = Some((p.x - x).max(MIN_COL));
+                }
+                save |= r.drag_stopped();
+                x = edge;
+            }
+            if save {
+                self.save_widths();
+            }
+        });
+    }
+
+    fn list(&mut self, ui: &mut Ui, shown: &[usize]) {
+        let t = theme::tokens(self.dark);
+        if let Some((title, text, spin)) = self.placeholder(shown.len()) {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.35);
+                if spin {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                }
+                ui.label(RichText::new(title).size(16.0));
+                ui.add_space(4.0);
+                ui.label(RichText::new(text).color(t.text_weak));
+            });
+            return;
+        }
+
+        const H: f32 = 24.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Solid bars: always visible when there is more to see, and never on top of the text
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let bars = &mut ui.visuals_mut().widgets;
+        bars.inactive.bg_fill = t.text_weak.gamma_multiply(0.6);
+        bars.hovered.bg_fill = t.text_weak;
+        bars.active.bg_fill = t.accent;
+        let view = ui.available_width() - ui.spacing().scroll.allocated_width();
+        let w = self.column_widths(ui, view);
+        let total: f32 = w.iter().sum();
+        let row_w = total.max(view);
+
+        // The header stays in place; it is painted after the rows, when the scroll position is known
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let mut copy = None;
+        let mut wanted = None;
+        let (busy, ready) = (self.job.is_some(), self.ready());
+        let out = egui::ScrollArea::both().auto_shrink(false).show_rows(ui, H, shown.len(), |ui, range| {
+            for n in range {
+                let a = &self.apps[shown[n]];
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, H), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &a.package));
+                let on = self.row.as_ref() == Some(&a.package);
+                let fill = if on {
+                    t.accent_bg
+                } else if resp.hovered() {
+                    t.control
+                } else if n % 2 == 1 {
+                    t.faint
+                } else {
+                    t.canvas
+                };
+                ui.painter().rect_filled(rect, 0.0, fill);
+                let main = if a.disabled { t.text_weak } else { t.text };
+                let (kind, color) = kind(a, t);
+                cell(ui, rect, &w, 0, &a.package, mono(), main);
+                cell(ui, rect, &w, 1, kind, ui_font(), color);
+                cell(ui, rect, &w, 2, a.version_code.as_deref().unwrap_or("-"), mono(), main);
+                cell(ui, rect, &w, 3, installer(a), ui_font(), t.text_weak);
+                cell(ui, rect, &w, 4, &a.path, mono(), t.text_weak);
+                if resp.clicked() || resp.secondary_clicked() {
+                    self.row = Some(a.package.clone());
+                }
+                if resp.double_clicked() {
+                    copy = Some(a.package.clone());
+                }
+                let resp = resp.on_hover_text(format!("{}\n{}", a.package, a.path));
+                resp.context_menu(|ui| {
+                    if ui.button("패키지 이름 복사").clicked() {
+                        copy = Some(a.package.clone());
+                    }
+                    if ui.button("APK 위치 복사").clicked() {
+                        copy = Some(a.path.clone());
+                    }
+                    ui.separator();
+                    ui.add_enabled_ui(ready && !busy, |ui| {
+                        ui.menu_button("APK 추출", |ui| {
+                            for (kind, text, tip) in [
+                                (Kind::Original, "원본 추출", "폰에 있는 APK 파일을 그대로 저장합니다. 서명이 유지됩니다."),
+                                (Kind::Single, "단일 APK 추출", "나뉜 APK를 하나로 합칩니다. 서명이 바뀌므로 분석용입니다."),
+                            ] {
+                                if ui.button(text).on_hover_text(tip).clicked() {
+                                    if let Some(serial) = self.selected.clone() {
+                                        wanted = Some(Request { kind, serial, package: a.package.clone(), version: a.version_code.clone() });
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        if wanted.is_some() {
+            self.wanted = wanted;
+        }
+        let left = head.left() - out.state.clamped_offset().x;
+        self.drawn = (left, w);
+        self.header(ui, head, left, &w);
+        if let Some(c) = copy {
+            let note = format!("복사함: {c}");
+            self.copy(c, note);
+        }
+    }
+
+    fn status_bar(&self, ui: &mut Ui, shown: usize) {
+        let t = theme::tokens(self.dark);
+        if let Some(j) = &self.job {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let stopping = j.cancel.load(Ordering::Relaxed);
+                    if ui.add_enabled(!stopping, egui::Button::new("취소")).clicked() {
+                        j.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(if stopping { "취소하는 중" } else { &j.text }).truncate());
+                    });
+                });
+            });
+        }
+        ui.horizontal(|ui| {
+            let (color, text) = match (self.device(), &self.adb_error) {
+                (_, Some(_)) => (t.error, "adb 연결 안 됨".to_string()),
+                (Some(d), _) => {
+                    let (c, s) = look(d, t);
+                    (c, format!("{} {s}", d.name()))
+                }
+                _ => (t.text_weak, "연결된 폰 없음".to_string()),
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, color);
+            ui.label(text);
+            ui.add_space(10.0);
+            ui.label(RichText::new(&self.note).color(t.text_weak));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.apps.is_empty() {
+                    ui.label(format!("{shown} / {}개", self.apps.len()));
+                }
+                if self.loading {
+                    ui.add(egui::Spinner::new().size(14.0));
+                }
+            });
+        });
+    }
+}
+
+/// The phone to show after the device list changed: the current one while it is connected, unless
+/// it was chosen automatically, is not usable, and another one is.
+fn choose(list: &[Device], current: Option<&str>, picked: bool) -> Option<String> {
+    let cur = list.iter().find(|d| Some(d.serial.as_str()) == current);
+    let ready = list.iter().find(|d| d.state == State::Ready);
+    let d = match cur {
+        Some(c) if picked || c.state == State::Ready => Some(c),
+        _ => ready.or(cur).or(list.first()),
+    };
+    d.map(|d| d.serial.clone())
+}
+
+/// Paints one cell of `row`, ending in "…" when the column is too narrow.
+fn cell(ui: &Ui, row: egui::Rect, w: &[f32; 5], col: usize, text: &str, font: FontId, color: egui::Color32) {
+    let x = row.left() + w[..col].iter().sum::<f32>() + PAD;
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((w[col] - 2.0 * PAD).max(0.0));
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(x, row.center().y - g.size().y / 2.0), g, color);
+}
+
+fn kind(a: &App, t: &theme::Tokens) -> (&'static str, egui::Color32) {
+    match (a.disabled, a.system) {
+        (true, _) => ("사용 중지", t.warn),
+        (_, true) => ("시스템", t.text_weak),
+        _ => ("설치", t.accent),
+    }
+}
+
+/// Dot colour and word for a phone's state.
+fn look<'a>(d: &'a Device, t: &theme::Tokens) -> (egui::Color32, &'a str) {
+    match &d.state {
+        State::Ready => (t.ok, "연결됨"),
+        State::Unauthorized => (t.warn, "허용 대기 중"),
+        State::Offline => (t.error, "응답 없음"),
+        State::Other(o) => (t.warn, o),
+    }
+}
+
+fn installer(a: &App) -> &str {
+    match a.installer.as_deref() {
+        Some("com.android.vending") => "Play 스토어",
+        Some("com.sec.android.app.samsungapps") => "Galaxy Store",
+        Some("com.skt.skaf.A000Z00040") => "원스토어",
+        Some(o) => o,
+        None => "-",
+    }
+}
+
+impl Rapps {
+    fn draw(&mut self, ui: &mut Ui) {
+        self.poll();
+        let shown = self.visible();
+        let canvas = theme::tokens(self.dark).canvas;
+        let narrow = ui.available_width() < NARROW;
+        egui::Panel::top("toolbar").frame(Frame::new().fill(canvas).inner_margin(Margin::symmetric(6, 5))).show(ui, |ui| self.toolbar(ui, &shown, narrow));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, shown.len()));
+        // The status bar names the phone too, so a small window only needs the panel to choose one
+        if !narrow || self.devices.as_ref().is_some_and(|d| d.len() > 1) {
+            egui::Panel::left("devices").resizable(true).default_size(210.0).min_size(130.0).show(ui, |ui| self.device_panel(ui));
+        }
+        // The toolbar, or a phone picked in the panel, may have changed what is listed
+        let shown = self.visible();
+        egui::CentralPanel::default().frame(Frame::NONE.fill(canvas)).show(ui, |ui| self.list(ui, &shown));
+        self.result_dialog();
+    }
+}
+
+impl eframe::App for Rapps {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        theme::sync_titlebar(&self.ctx, self.dark);
+        self.draw(ui);
+        if let Some(r) = self.wanted.take() {
+            self.export(r, rfd::FileDialog::new().set_parent(frame));
+        }
+    }
+}
+
+/// Opens the folder a file is in, or the folder itself.
+fn show_in_explorer(p: &std::path::Path) {
+    let dir = if p.is_dir() { Some(p) } else { p.parent() };
+    if let Some(d) = dir {
+        let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+    struct Win {
+        ctx: egui::Context,
+        app: Rapps,
+        size: egui::Vec2,
+        time: f64,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    impl Win {
+        fn new(size: egui::Vec2) -> Self {
+            Self::with_file(size, None)
+        }
+
+        fn with_file(size: egui::Vec2, file: Option<PathBuf>) -> Self {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut app = Rapps::idle(&ctx, file);
+            app.devices = Some(vec![Device { serial: "S".into(), state: State::Ready, model: None }]);
+            app.selected = Some("S".into());
+            app.apps = (0..300)
+                .map(|i| App { package: format!("com.example.app{i:03}"), system: false, disabled: false, version_code: Some("1".into()), installer: None, path: format!("/data/app/{}/base.apk", "x".repeat(100)) })
+                .collect();
+            let mut w = Win { ctx, app, size, time: 0.0, shapes: Vec::new() };
+            w.frame(vec![]);
+            w.frame(vec![]);
+            w
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            let app = &mut self.app;
+            // No renderer here: the drawing output is dropped
+            let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            self.shapes = std::mem::take(&mut out.shapes);
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+
+        /// Middle of the handle on the right edge of column `i`.
+        fn grip(&self, i: usize) -> Pos2 {
+            let (left, w) = self.app.drawn;
+            pos2(left + w[..=i].iter().sum::<f32>(), 55.0)
+        }
+    }
+
+    #[test]
+    fn choosing_among_several_phones() {
+        let dev = |s: &str, state| Device { serial: s.into(), state, model: None };
+        let (wait, ok) = (State::Unauthorized, State::Ready);
+        let list = [dev("A", wait.clone()), dev("B", ok.clone()), dev("emulator-5554", ok)];
+        let pick = |list: &[Device], cur, picked| choose(list, cur, picked);
+        assert_eq!(pick(&list, None, false).as_deref(), Some("B"), "first usable phone");
+        assert_eq!(pick(&list, Some("A"), false).as_deref(), Some("B"), "not chosen by the user: move on");
+        assert_eq!(pick(&list, Some("A"), true).as_deref(), Some("A"), "chosen by the user: stay");
+        assert_eq!(pick(&list, Some("emulator-5554"), false).as_deref(), Some("emulator-5554"), "a usable phone stays");
+        assert_eq!(pick(&list, Some("gone"), true).as_deref(), Some("B"), "unplugged");
+        assert_eq!(pick(&list[..1], None, false).as_deref(), Some("A"));
+        assert_eq!(pick(&[], Some("A"), true), None);
+    }
+
+    #[test]
+    fn drag_and_fit_columns() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        for i in 0..4 {
+            let (from, before) = (w.grip(i), w.app.drawn.1);
+            w.frame(vec![Event::PointerMoved(from)]);
+            w.button(from, true);
+            w.frame(vec![Event::PointerMoved(from + vec2(20.0, 0.0))]);
+            w.frame(vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+            w.button(from + vec2(60.0, 0.0), false);
+            w.frame(vec![]);
+            let after = w.app.drawn.1;
+            assert!((after[i] - before[i] - 60.0).abs() < 1.0, "column {i}: {before:?} -> {after:?}");
+            assert!((0..4).all(|k| k == i || after[k] == before[k]), "only column {i} changes");
+        }
+        w.time += 2.0;
+        let g = w.grip(0);
+        w.frame(vec![Event::PointerMoved(g)]);
+        for down in [true, false, true, false] {
+            w.button(g, down);
+        }
+        w.frame(vec![]);
+        assert_eq!(w.app.drawn.1[0], w.app.fit.unwrap()[0]);
+    }
+
+    #[test]
+    fn widths_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("rapps-test-{}", std::process::id()));
+        let file = dir.join("columns.txt");
+        let size = vec2(1100.0, 700.0);
+        let mut w = Win::with_file(size, Some(file.clone()));
+        let from = w.grip(0);
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.button(from, true);
+        w.frame(vec![Event::PointerMoved(from + vec2(70.0, 0.0))]);
+        assert!(!file.exists(), "written once, when the drag ends");
+        w.button(from + vec2(70.0, 0.0), false);
+        let again = Win::with_file(size, Some(file));
+        assert!(w.app.widths[0].is_some());
+        assert!((again.app.drawn.1[0] - w.app.widths[0].unwrap()).abs() < 0.1);
+        assert_eq!(again.app.widths[1..], [None; 4], "untouched columns stay automatic");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Centre of the text `label` in what was last drawn.
+    fn find(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
+        shapes.iter().rev().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn export_menu() {
+        for (item, kind) in [("원본 추출", Kind::Original), ("단일 APK 추출", Kind::Single)] {
+            let mut w = Win::new(vec2(1100.0, 700.0));
+            let row = find(&w.shapes, "com.example.app003").unwrap();
+            w.frame(vec![Event::PointerMoved(row)]);
+            for pressed in [true, false] {
+                w.frame(vec![Event::PointerButton { pos: row, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            for label in ["APK 추출", item] {
+                for _ in 0..5 {
+                    w.frame(vec![]);
+                }
+                let at = find(&w.shapes, label).unwrap_or_else(|| panic!("{label} is not in the menu"));
+                w.frame(vec![Event::PointerMoved(at)]);
+                w.button(at, true);
+                w.button(at, false);
+            }
+            let r = w.app.wanted.expect("an export was asked for");
+            assert_eq!((r.kind, r.serial.as_str(), r.package.as_str()), (kind, "S", "com.example.app003"));
+            assert_eq!(r.stem(), "com.example.app003-1");
+        }
+    }
+
+    #[test]
+    fn scrolls_sideways() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        let start = w.app.drawn.0;
+        assert!(w.app.drawn.1.iter().sum::<f32>() > 1100.0, "the long path is not cut to the window");
+        w.frame(vec![Event::PointerMoved(pos2(600.0, 300.0))]);
+        w.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(-150.0, 0.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+        for _ in 0..20 {
+            w.frame(vec![]);
+        }
+        assert!((start - w.app.drawn.0 - 150.0).abs() < 2.0, "header follows the rows: {start} -> {}", w.app.drawn.0);
+    }
+
+    #[test]
+    fn follows_window_size() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        let wide = w.app.drawn;
+        w.size = vec2(480.0, 400.0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.app.drawn.1[0] < wide.1[0] || wide.1[0] <= 192.0);
+        assert_eq!(w.app.drawn.0, 0.0, "the phone panel makes room");
+        w.size = vec2(2600.0, 700.0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let right = w.app.drawn.0 + w.app.drawn.1.iter().sum::<f32>();
+        assert!((2560.0..=2600.0).contains(&right), "the last column fills a large window: {right}");
+    }
+}

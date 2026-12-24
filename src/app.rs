@@ -178,7 +178,7 @@ fn ui_font() -> FontId {
 
 impl Rapps {
     pub fn new(ctx: &egui::Context) -> Self {
-        let app = Self::idle(ctx, settings::path());
+        let app = Self::idle(ctx, Some(settings::path()));
         let (t, c) = (app.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let send = |m| {
@@ -434,7 +434,7 @@ impl Rapps {
                 Kind::Single => dialog.set_title("단일 APK 저장").add_filter("APK", &["apk"]).set_file_name(format!("{}-single.apk", r.stem())).save_file(),
             };
             let Some(dest) = dest else { return send(Msg::Exported(None)) };
-            let keys = settings::dir().unwrap_or_else(std::env::temp_dir);
+            let keys = settings::dir();
             let out = export::run(&r, &dest, &keys, &cancel, &|s| send(Msg::Step(s)));
             send(Msg::Exported(if cancel.load(Ordering::Relaxed) && out.is_err() { None } else { Some(out.map_err(|e| e.to_string())) }));
         });
@@ -537,7 +537,7 @@ impl Rapps {
     fn build(&mut self, install: bool) {
         let (Some(w), Some(serial)) = (&self.work, self.selected.clone()) else { return };
         let Some(p) = w.projects.get(w.current).cloned() else { return };
-        let keys = settings::dir().unwrap_or_else(std::env::temp_dir);
+        let keys = settings::dir();
         self.run_task(if install { Task::BuildInstall } else { Task::Build }, "컴파일 준비 중", move |cancel, step| {
             let apk = project::build(&p, &keys, cancel, step)?;
             if install { work::install(&serial, &[apk], cancel, step).map(|_| Some("컴파일해서 설치했습니다.".to_string())) } else { Ok(Some("수정한 폴더를 APK로 묶고 서명했습니다.".to_string())) }

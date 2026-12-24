@@ -155,8 +155,13 @@ pub fn is_jadx(p: &Path) -> bool {
 }
 
 pub fn open_jadx(jadx: &Path, apk: &Path) -> io::Result<()> {
-    // Only a .bat would show a console
-    Command::new(jadx).arg(apk).creation_flags(export::CREATE_NO_WINDOW).spawn()?;
+    // jadx may outlive this program: working in our folder, it would keep that from being deleted.
+    // Only a .bat would show a console.
+    let dir = jadx.parent().unwrap_or(jadx);
+    // What it leaves goes into our folder, to be deleted with it
+    let cache = crate::settings::dir().join("jadx-cache");
+    std::fs::create_dir_all(&cache)?;
+    Command::new(jadx).arg(apk).current_dir(dir).env("JADX_CACHE_DIR", &cache).env("TMP", &cache).env("TEMP", &cache).creation_flags(export::CREATE_NO_WINDOW).spawn()?;
     Ok(())
 }
 

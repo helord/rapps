@@ -10,7 +10,7 @@
 //! ```
 
 use crate::export::{self, Request};
-use crate::{adb, sign};
+use crate::{adb, settings, sign};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -24,9 +24,8 @@ pub struct Project {
     pub resources: bool,
 }
 
-/// Not in Documents: OneDrive often syncs that, and this is thousands of small files.
 pub fn default_root() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rapps")
+    settings::home().join("work")
 }
 
 fn java() -> io::Result<PathBuf> {

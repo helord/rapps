@@ -1,6 +1,6 @@
 [package]
 name = "rapps"
-version = "0.1.3"
+version = "0.2.0-test2"
 edition = "2024"
 rust-version = "1.95"
 description = "Shows the apps installed on a connected Android phone (over adb)"
@@ -10,6 +10,10 @@ description = "Shows the apps installed on a connected Android phone (over adb)"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "system_fonts", "wgpu_no_default_features"] }
 egui = "0.38"
 rfd = "0.18"
+# App icons: pictures, and the vector drawings Android has for most of them
+resvg = { version = "0.51", default-features = false }
+png = "0.18"
+image-webp = "0.2"
 serde_json = "1"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 ring = "0.17"

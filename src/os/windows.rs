@@ -13,7 +13,7 @@ pub const JADX_FILE: &str = "이름이 jadx-gui로 시작하는 .exe나 .bat";
 pub const NO_JADX: &str = "디컴파일한 코드를 보려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.";
 /// Installs jadx
 pub const JADX_INSTALL: Option<&str> = None;
-pub const SEARCH_HINT: &str = "패키지 이름 검색 (Ctrl+F)";
+pub const SEARCH_HINT: &str = "앱 이름, 패키지 검색 (Ctrl+F)";
 pub const REFRESH_HINT: &str = "새로 고침 (F5)";
 pub const REFRESH_KEY: &str = "F5";
 pub const NEW_LINE: &str = "\r\n";

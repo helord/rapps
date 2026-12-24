@@ -3,12 +3,14 @@
 USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 Windows·macOS 프로그램. 화면은 [rhex](https://github.com/helord/rhex)의 테마를 씁니다.
 
 - 폰 연결·해제·USB 디버깅 허용을 실시간으로 표시
-- 전체 / 설치한 앱 / 시스템 필터, 패키지 이름 검색
+- 앱의 아이콘과 이름 표시. APK에서 필요한 부분만 읽어 와 `data/icons`에 보관하며, 읽지 못하면 패키지 이름만 표시
+- 전체 / 설치한 앱 / 시스템 필터, 앱 이름과 패키지 이름 검색(시스템 앱의 이름은 목록에 한 번 보인 뒤부터 검색됨)
 - 열 제목의 경계선을 끌어 너비 조절, 경계선을 더블클릭하면 내용에 맞춤. 너비는 저장되며, 열 제목을 오른쪽 클릭하면 자동 너비로 되돌릴 수 있음
 - 긴 내용은 가로 스크롤(아래 스크롤바 또는 Shift+휠). 패키지 열은 왼쪽에 고정
 - 자동 너비는 지금 보이는 앱에 맞춤
 - 오른쪽 클릭 메뉴로 패키지 이름과 APK 위치 복사
 - 앱을 더블클릭하면 작업창 열기(Esc로 돌아가기)
+  - 앱이 입체 블록으로 보이고, 선택한 작업 폴더에 풀린 만큼 코드·리소스·설정 층으로 벌어짐. 멈춰 있을 때는 다시 그리지 않으며, 느린 PC에서는 자동으로 간단해짐. 설정에서 끌 수 있음
   - 아래쪽 **작업 폴더** 목록에서 컴파일할 폴더를 클릭해 선택, 더블클릭하면 폴더 열기. 작업 중에는 선택을 바꿀 수 없음
   - **디컴파일**: 새 작업 폴더에 코드(smali)와 리소스를 풀고 jadx-gui로 열기. split APK는 하나로 합침
   - **디컴파일 (-r)**: 리소스는 원본 그대로 두고 코드만 푼 뒤 폴더 열기. 코드만 고칠 때 알맞음
@@ -26,7 +28,7 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 
 - 설정, 서명 키, 작업 폴더, 임시 파일은 `~/Library/Application Support/rapps`에 저장합니다. 앱 묶음(`rapps.app`) 안에는 쓰지 않습니다. 모두 지우려면 앱과 이 폴더를 함께 지우세요. 작업 폴더 위치는 설정에서 바꿀 수 있습니다.
 - 새 버전은 `rapps.app`만 바꾸면 됩니다. 작업물과 서명 키는 그대로 남습니다.
-- 글꼴은 macOS에 있는 San Francisco와 Apple SD 산돌고딕 Neo를 씁니다. 앱에 넣어 배포하지는 않으며, 없으면 Pretendard를 씁니다.
+- 글꼴은 macOS에 있는 San Francisco와 Apple SD 산돌고딕 Neo를 씁니다. 앱에 넣어 배포하지는 않으며, 없으면 Pretendard를 씁니다. 앱 이름과 큰 버튼 같은 굵은 글자는 Windows와 같이 Pretendard Medium입니다.
 - 단축키: 검색 Cmd+F, 새로 고침 Cmd+R(또는 F5)
 - 콘솔은 `.command` 파일을 여는 기본 터미널에서 열립니다.
 - jadx는 `brew install jadx`로 설치하면 자동으로 찾습니다. 없으면 이 명령을 안내합니다. 직접 지정할 때는 `bin` 폴더의 `jadx-gui` 파일을 고릅니다. 앱에 든 줄인 Java로는 jadx를 실행하지 않으므로 Java가 따로 있어야 합니다.
@@ -115,7 +117,7 @@ $env:RAPPS_OUT = "결과를 저장할 폴더"
 cargo test phone -- --ignored --nocapture
 ```
 
-설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다. `RAPPS_EDIT`에 `원래글자=바꿀글자`를 적으면 디컴파일한 파일을 고친 뒤 컴파일합니다.
+설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다. 이름과 아이콘 읽기는 `every_icon`(모든 앱)과 `split_app`(split APK)으로 시험하며, 필요한 값은 `src/art.rs`의 설명에 있습니다. `RAPPS_EDIT`에 `원래글자=바꿀글자`를 적으면 디컴파일한 파일을 고친 뒤 컴파일합니다.
 
 | 파일 | 내용 |
 |---|---|
@@ -128,6 +130,9 @@ cargo test phone -- --ignored --nocapture
 | `src/sign.rs` | APK 서명(v2) |
 | `src/settings.rs` | 열 너비, jadx와 작업 폴더 위치 저장 |
 | `src/os/windows.rs`, `src/os/macos.rs` | OS마다 다른 부분: 콘솔, 폴더 열기, 프로세스, 찾는 위치 |
+| `src/art.rs` | 앱의 이름과 아이콘: 폰에서 읽기, 그리기, 보관 |
+| `src/res.rs` | APK의 리소스 표와 바이너리 XML 읽기 |
+| `src/stage.rs`, `src/stage.wgsl`, `src/blit.wgsl` | 작업창의 입체 블록: 그래픽 카드로 그리기, 부담 조절 |
 | `src/icons.rs` | 화면 아이콘 |
 | `src/theme.rs` | rhex에서 가져온 테마 |
 

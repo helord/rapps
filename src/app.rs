@@ -2,15 +2,17 @@
 //! Double-clicking an app puts its workspace in place of the list.
 
 use crate::adb::{self, App, Device, State};
+use crate::art::{self, Art, Gallery};
 use crate::export::{self, Kind, Request};
 use crate::icons;
 use crate::os;
 use crate::project::{self, Project};
 use crate::settings;
+use crate::stage::{Level, Pose, Stage};
 use crate::theme;
 use crate::work::{self, Access};
 use egui::{Align, Align2, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -162,6 +164,13 @@ pub struct Rapps {
     pick: Option<Pick>,
     /// When the user closed the window during an export; it closes once the export has cleaned up
     closing: Option<Instant>,
+    /// Names and icons; `None` in tests, which have no phone to ask
+    gallery: Option<Gallery>,
+    /// For apps without an icon
+    plain: Arc<Art>,
+    stage: Stage,
+    /// The app on the stage as an object; otherwise its flat icon
+    depth: bool,
 }
 
 /// Closing again after this long no longer waits for the export
@@ -170,9 +179,13 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const FINISH_WAIT: Duration = Duration::from_secs(120);
 
 const COLS: [&str; 5] = ["패키지", "종류", "버전 코드", "설치한 곳", "APK 위치"];
+/// Kept next to the column widths when the user turned the 3D view off
+const FLAT: &str = "flat.txt";
 const MIN_COL: f32 = 48.0;
 /// Space left and right of the text in a cell
 const PAD: f32 = 10.0;
+/// Where the names in the first column start, right of the icons
+const ICON: f32 = 54.0;
 /// Below this window width the search box gets its own line and a lone phone's panel is hidden
 const NARROW: f32 = 640.0;
 
@@ -189,7 +202,8 @@ fn ui_font() -> FontId {
 
 impl Rapps {
     pub fn new(ctx: &egui::Context) -> Self {
-        let app = Self::idle(ctx, Some(settings::path()));
+        let mut app = Self::idle(ctx, Some(settings::path()));
+        app.gallery = Some(Gallery::new(ctx, settings::dir().join("icons")));
         let (t, c) = (app.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let send = |m| {
@@ -248,6 +262,10 @@ impl Rapps {
             setup: None,
             pick: None,
             closing: None,
+            gallery: None,
+            plain: Arc::new(art::plain(ctx)),
+            stage: Stage::default(),
+            depth: file.as_deref().is_none_or(|f| settings::load_path(&f.with_file_name(FLAT)).is_none()),
         }
     }
 
@@ -389,6 +407,10 @@ impl Rapps {
                         Ok(a) => {
                             self.apps = a;
                             self.fit = None;
+                            if let (Some(g), Some(serial)) = (&self.gallery, &self.selected) {
+                                // Those are what people look for; the others follow as they are seen
+                                g.expect(serial, self.apps.iter().filter(|a| !a.system));
+                            }
                             // The app may have been replaced or removed
                             if let Some(package) = self.work.as_ref().map(|w| w.app.package.clone()) {
                                 match self.apps.iter().find(|a| a.package == package).cloned() {
@@ -416,6 +438,9 @@ impl Rapps {
     /// Runs before every frame, and also while the window is minimized.
     fn tick(&mut self) {
         self.poll();
+        if let Some(g) = &self.gallery {
+            g.pause(self.job.is_some());
+        }
         if self.ctx.input(|i| i.viewport().close_requested()) {
             // Exiting now would leave half-copied files and a running Java behind
             if let Some(j) = &self.job {
@@ -603,6 +628,11 @@ impl Rapps {
         }
     }
 
+    /// The app's name and icon, once they have been read.
+    fn art(&self, a: &App) -> Option<Arc<Art>> {
+        self.gallery.as_ref()?.get(self.selected.as_deref()?, a)
+    }
+
     fn work_toolbar(&mut self, ui: &mut Ui) {
         // With a menu open, Esc only closes that
         let mut back = !egui::Popup::is_any_open(ui.ctx()) && self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| w.ask.is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -612,9 +642,7 @@ impl Rapps {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.setup_button(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some(w) = &self.work {
-                        ui.add(egui::Label::new(RichText::new(&w.app.package).size(15.0).strong()).truncate());
-                    }
+                    back |= ui.add(egui::Label::new(RichText::new("앱 목록").color(theme::tokens(self.dark).text_weak)).sense(Sense::click())).clicked();
                 });
             });
         });
@@ -640,115 +668,146 @@ impl Rapps {
         let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
         let p = w.projects.get(w.current);
         let first = |text| if p.is_some() { text } else { "먼저 디컴파일하세요." };
-        type Tile<'a> = (Act, &'a str, &'a str, &'a str, bool);
-        let groups: [(&str, Vec<Tile>); 3] = [
-            (
-                "분석",
-                vec![
-                    (Act::Decompile, icons::CODE, "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
-                    (Act::DecompileCode, icons::FILE, "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
-                    (Act::OpenFolder, icons::FOLDER, "작업 폴더 열기", first("선택한 폴더를 엽니다."), p.is_some()),
-                ],
-            ),
-            (
-                "수정과 설치",
-                vec![
-                    (Act::Build, icons::BUILD, "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
-                    (Act::BuildInstall, icons::PHONE, "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
-                    (Act::Install, icons::DOWNLOAD, "APK 설치", "앱 데이터는 유지됩니다.", ready && free),
-                ],
-            ),
-            (
-                "추출과 콘솔",
-                vec![
-                    (Act::Export(Kind::Original), icons::EXPORT, "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
-                    (Act::DataConsole, icons::CONSOLE, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
-                    (Act::AppConsole, icons::CONSOLE, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
-                ],
-            ),
+        // What it does, its icon and name, more about it, and whether it can be done now
+        type Action<'a> = (Act, &'a str, &'a str, &'a str, bool);
+        let main: [Action; 2] = [
+            (Act::Decompile, icons::CODE, "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
+            (Act::BuildInstall, icons::PHONE, "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
         ];
+        let more: [Action; 6] = [
+            (Act::DecompileCode, icons::FILE, "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
+            (Act::Build, icons::BUILD, "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
+            (Act::Install, icons::DOWNLOAD, "APK 설치", "PC에 있는 APK를 설치합니다. 앱 데이터는 유지됩니다.", ready && free),
+            (Act::Export(Kind::Original), icons::EXPORT, "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
+            (Act::DataConsole, icons::CONSOLE, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
+            (Act::AppConsole, icons::CONSOLE, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
+        ];
+        let art = self.art(a);
+        let short = a.package.rsplit('.').next().unwrap_or(&a.package);
+        let label = art.as_ref().and_then(|x| x.label.as_deref()).unwrap_or(short).to_string();
+        let art = art.unwrap_or_else(|| self.plain.clone());
+        // A task that waits for the user in a file dialog is not at work
+        let busy = self.job.as_ref().is_some_and(|j| !j.text.ends_with("선택 중"));
+        let pose = Pose { open: [p.is_some(), p.is_some_and(|p| p.resources)], busy };
         let (mut act, mut choose, mut open) = (None, None, None);
-        let card = || Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(Margin::same(10));
-        Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-            egui::Panel::bottom("remove").frame(Frame::new().inner_margin(Margin { top: 8, ..Margin::ZERO })).show_separator_line(false).show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let b = egui::Button::new(RichText::new("삭제").color(t.error)).min_size(vec2(72.0, 28.0));
-                    if ui.add_enabled(ready && free && here, b).on_hover_text(remove).on_disabled_hover_text(or_gone(remove)).clicked() {
-                        act = Some(Act::Remove);
+        let (depth, dark, root) = (self.depth, self.dark, self.root());
+        let stage = &mut self.stage;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let page = ui.available_rect_before_wrap();
+            let wide = page.width() >= WIDE;
+            let edge = if wide { 36.0 } else { 20.0 };
+            let (left, right) = (page.left() + edge, page.right() - edge);
+            let top = egui::Rect::from_min_size(page.min, vec2(page.width(), if wide { 372.0 } else { 452.0 }));
+            let place = if wide { (egui::pos2(page.left() + page.width() * 0.725, top.top() + 178.0), (page.width() * 0.114).min(100.0)) } else { (egui::pos2(page.center().x + 4.0, top.top() + 122.0), 74.0) };
+            let marks = stage.show(ui, top, place, depth, &a.package, &art, t.canvas, pose);
+            for ((at, seen), (name, color)) in marks.iter().zip([("코드", t.accent), ("리소스", t.ok), ("설정", t.warn)]).filter(|_| wide) {
+                // They come once the layers have almost arrived
+                let color = color.gamma_multiply(((seen - 0.6) / 0.4).clamp(0.0, 1.0));
+                if color.a() > 0 {
+                    let to = *at + vec2(8.0, -34.0);
+                    ui.painter().circle_filled(*at, 2.2, color);
+                    ui.painter().line_segment([*at, to + vec2(0.0, 9.0)], Stroke::new(1.0, color.gamma_multiply(0.55)));
+                    ui.painter().text(to, Align2::CENTER_CENTER, name, theme::medium(12.0), color);
+                }
+            }
+            let column = egui::Rect::from_min_max(egui::pos2(left, top.top() + if wide { 66.0 } else { 248.0 }), egui::pos2(if wide { page.left() + page.width() * 0.5 } else { right }, top.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                ui.horizontal(|ui| {
+                    if here {
+                        let (kind, _) = kind(a, t);
+                        theme::badge(ui, kind, t.text);
+                        theme::badge(ui, &format!("버전 {}", a.version_code.as_deref().unwrap_or("-")), t.text_weak);
+                        if a.installer.is_some() {
+                            theme::badge(ui, installer(a), t.text_weak);
+                        }
+                    } else {
+                        ui.label(RichText::new(GONE).color(t.warn));
+                    }
+                });
+                ui.add_space(12.0);
+                let size = if label.chars().count() > 14 || !wide { 31.0 } else { 40.0 };
+                let strong = if dark { egui::Color32::WHITE } else { t.text };
+                let name = theme::cut(ui, &label, theme::medium(size), strong, ui.available_width(), 2);
+                ui.label(name);
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(&a.package).color(t.text_weak)).truncate()).on_hover_text(if here { &a.path } else { GONE });
+                ui.add_space(26.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for (what, icon, name, about, on) in main {
+                        if ui.add_enabled_ui(on, |ui| theme::pill(ui, icon, name, what == Act::Decompile)).inner.on_hover_text(about).on_disabled_hover_text(about).clicked() {
+                            act = Some(what);
+                        }
                     }
                 });
             });
-            let view = ui.available_height();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let top = ui.cursor().top();
-                let about = format!("종류 {}  ·  버전 코드 {}  ·  설치한 곳 {}", or_gone(kind(a, t).0), a.version_code.as_deref().unwrap_or("-"), installer(a));
-                ui.add(egui::Label::new(RichText::new(about).color(t.text_weak)).truncate());
-                if here {
-                    ui.add(egui::Label::new(RichText::new(&a.path).color(t.text_weak)).truncate());
-                }
-                ui.add_space(6.0);
-                let mut group = |ui: &mut Ui, (title, tiles): &(&str, Vec<Tile>), rows: usize| {
-                    card().show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.set_min_height(22.0 + rows as f32 * (theme::TILE + 6.0));
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.label(RichText::new(*title).color(t.text_weak));
-                        for (what, icon, name, text, on) in tiles {
-                            let r = ui.add_enabled_ui(*on, |ui| theme::tile(ui, icon, name, text, *what == Act::Decompile)).inner;
-                            if matches!(what, Act::Export(_)) {
-                                egui::Popup::menu(&r).width(r.rect.width()).show(|ui| {
-                                    // As wide as the button it belongs to, with choices as easy to hit
-                                    ui.set_width(r.rect.width() - ui.spacing().menu_margin.sum().x - 2.0);
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    for (kind, icon, text, tip) in [
-                                        (Kind::Original, icons::COPY, "원본 추출", "그대로 저장합니다. 서명이 유지됩니다."),
-                                        (Kind::Single, icons::PACKAGE, "단일 APK 추출", "하나로 합칩니다. 서명이 바뀝니다."),
-                                    ] {
-                                        if theme::tile(ui, icon, text, tip, false).clicked() {
-                                            act = Some(Act::Export(kind));
-                                        }
-                                    }
-                                });
-                            } else if r.clicked() {
-                                act = Some(*what);
+            ui.allocate_rect(top, Sense::hover());
+            let below = egui::Rect::from_min_max(egui::pos2(left, top.bottom() - if wide { 26.0 } else { 0.0 }), egui::pos2(right, f32::INFINITY));
+            let below = ui.scope_builder(egui::UiBuilder::new().max_rect(below), |ui| {
+                const GAP: f32 = 8.0;
+                let n = if wide { more.len() } else { 3 };
+                let width = (ui.available_width() - GAP * (n - 1) as f32) / n as f32;
+                ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+                for line in more.chunks(n) {
+                    ui.horizontal(|ui| {
+                        for (what, icon, name, about, on) in line {
+                            let r = ui.add_enabled_ui(*on, |ui| theme::quick(ui, width, icon, name)).inner.on_disabled_hover_text(*about);
+                            if !matches!(what, Act::Export(_)) {
+                                if r.on_hover_text(*about).clicked() {
+                                    act = Some(*what);
+                                }
+                                continue;
                             }
+                            egui::Popup::menu(&r).show(|ui| {
+                                ui.set_width(280.0);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                for (kind, icon, text, tip) in [
+                                    (Kind::Original, icons::COPY, "원본 추출", "그대로 저장합니다. 서명이 유지됩니다."),
+                                    (Kind::Single, icons::PACKAGE, "단일 APK 추출", "하나로 합칩니다. 서명이 바뀝니다."),
+                                ] {
+                                    if theme::tile(ui, icon, text, tip).clicked() {
+                                        act = Some(Act::Export(kind));
+                                    }
+                                }
+                            });
                         }
                     });
-                };
-                if ui.available_width() >= WIDE {
-                    ui.columns(3, |cols| {
-                        for (ui, g) in cols.iter_mut().zip(&groups) {
-                            group(ui, g, 3);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("작업 폴더").font(theme::medium(14.5)));
+                    if !w.projects.is_empty() {
+                        ui.label(RichText::new(w.projects.len().to_string()).color(t.text_weak));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let quiet = |text: &str, color| egui::Button::new(RichText::new(text).color(color)).frame_when_inactive(false).min_size(vec2(56.0, 26.0));
+                        if ui.add_enabled(ready && free && here, quiet("삭제", t.error)).on_hover_text(remove).on_disabled_hover_text(or_gone(remove)).clicked() {
+                            act = Some(Act::Remove);
+                        }
+                        if p.is_some() && ui.add(quiet("폴더 열기", t.text_weak)).on_hover_text("선택한 폴더를 엽니다.").clicked() {
+                            act = Some(Act::OpenFolder);
                         }
                     });
-                } else {
-                    for g in &groups {
-                        group(ui, g, g.1.len());
+                });
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if w.projects.is_empty() {
+                    ui.label(RichText::new("아직 작업 폴더가 없습니다. 디컴파일하면 여기에 생깁니다.").color(t.text_weak));
+                    ui.add(egui::Label::new(RichText::new(format!("위치: {}", root.display())).size(12.0).color(t.text_weak)).wrap());
+                }
+                for (i, p) in w.projects.iter().enumerate() {
+                    let r = folder_row(ui, p, i == w.current, t);
+                    if r.double_clicked() {
+                        open = Some(p.dir.clone());
+                    }
+                    // A running task still needs to know which one it is for
+                    if r.clicked() && free {
+                        choose = Some(i);
                     }
                 }
-                ui.add_space(3.0);
-                let left = view - (ui.cursor().top() - top);
-                card().show(ui, |ui| {
-                    ui.set_min_size(vec2(ui.available_width(), (left - 22.0).max(60.0)));
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("작업 폴더").color(t.text_weak));
-                    ui.add_space(3.0);
-                    if w.projects.is_empty() {
-                        ui.label("아직 작업 폴더가 없습니다. 디컴파일하면 여기에 생깁니다.");
-                        ui.add(egui::Label::new(RichText::new(format!("위치: {}", self.root().display())).color(t.text_weak)).wrap());
-                    }
-                    for (i, p) in w.projects.iter().enumerate() {
-                        let r = folder_row(ui, p, i == w.current, t);
-                        if r.double_clicked() {
-                            open = Some(p.dir.clone());
-                        }
-                        // A running task still needs to know which one it is for
-                        if r.clicked() && free {
-                            choose = Some(i);
-                        }
-                    }
-                });
+                ui.add_space(12.0);
             });
+            ui.expand_to_include_rect(below.response.rect);
         });
         if let (Some(i), Some(w)) = (choose, &mut self.work) {
             w.current = i;
@@ -772,6 +831,7 @@ impl Rapps {
         let t = theme::tokens(self.dark);
         let root = self.root();
         let (mut pick, mut reset, mut close) = (None, None, false);
+        let (mut depth, mut flip) = (self.depth, false);
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
         let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 520.0));
@@ -825,8 +885,24 @@ impl Rapps {
                 }
             });
             ui.add_space(14.0);
+            ui.label(RichText::new("화면").strong());
+            flip = ui.checkbox(&mut depth, "앱을 입체로 보여주기").changed();
+            let text = match self.stage.level {
+                Level::Flat => "이 PC에는 그래픽 드라이버가 없어 아이콘만 보여줍니다.",
+                Level::Still => "이 PC에서 느려서 움직이지 않게 했습니다.",
+                _ => "끄면 아이콘만 보여줍니다. PC가 느리거나 배터리를 아낄 때 끄세요.",
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
+            ui.add_space(14.0);
             close = ui.button("닫기").clicked();
         });
+        if flip {
+            self.depth = depth;
+            let saved = self.file.as_deref().map_or(Ok(()), |f| settings::save_path(&f.with_file_name(FLAT), (!depth).then_some(Path::new("flat"))));
+            if let (Err(e), Some(s)) = (saved, &mut self.setup) {
+                s.error = format!("설정을 저장하지 못했습니다: {e}");
+            }
+        }
         if close || modal.should_close() {
             self.setup = None;
         } else if pick.is_some() {
@@ -948,7 +1024,7 @@ impl Rapps {
             Filter::All => true,
             Filter::User => !a.system,
             Filter::System => a.system,
-        } && (q.is_empty() || a.package.to_lowercase().contains(&q));
+        } && (q.is_empty() || a.package.to_lowercase().contains(&q) || self.gallery.as_ref().zip(self.selected.as_deref()).and_then(|(g, s)| g.label(s, a)).is_some_and(|l| l.to_lowercase().contains(&q)));
         (0..self.apps.len()).filter(|&i| hit(&self.apps[i])).collect()
     }
 
@@ -1072,7 +1148,7 @@ impl Rapps {
             // Fixed-width font: the longest text is the widest
             let longest = |f: fn(&App) -> &str| width(shown.iter().map(|&i| f(&self.apps[i])).max_by_key(|s| s.len()).unwrap_or(""), mono());
             let widest = |f: fn(&App) -> &str| shown.iter().map(|&i| width(f(&self.apps[i]), ui_font())).fold(0.0, f32::max);
-            let text = [longest(|a| &a.package), widest(|a| kind(a, &theme::DARK).0), longest(|a| a.version_code.as_deref().unwrap_or("-")), widest(installer), longest(|a| &a.path)];
+            let text = [widest(|a| &a.package) + ICON - PAD, widest(|a| kind(a, &theme::DARK).0), longest(|a| a.version_code.as_deref().unwrap_or("-")), widest(installer), longest(|a| &a.path)];
             std::array::from_fn(|i| (text[i].max(width(COLS[i], ui_font())) + 2.0 * PAD + 2.0).ceil())
         });
         let mut w: [f32; 5] = std::array::from_fn(|i| self.widths[i].unwrap_or(fit[i]));
@@ -1157,7 +1233,7 @@ impl Rapps {
             return;
         }
 
-        const H: f32 = 24.0;
+        const H: f32 = 46.0;
         ui.spacing_mut().item_spacing.y = 0.0;
         // Solid bars: always visible when there is more to see, and never on top of the text
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -1189,8 +1265,6 @@ impl Rapps {
                     t.accent_bg
                 } else if resp.hovered() {
                     t.control
-                } else if n % 2 == 1 {
-                    t.faint
                 } else {
                     t.canvas
                 };
@@ -1204,7 +1278,7 @@ impl Rapps {
                 // The package name stays in view, on top of what scrolls under it
                 let fixed = egui::Rect::from_min_size(egui::pos2(head.left(), rect.top()), vec2(w[0], H));
                 ui.painter().rect_filled(fixed, 0.0, fill);
-                cell(ui, fixed, &w, 0, &a.package, mono(), main);
+                name_cell(ui, fixed, a, self.art(a).as_deref(), main, t);
                 if resp.clicked() || resp.secondary_clicked() {
                     self.row = Some(a.package.clone());
                 }
@@ -1307,6 +1381,36 @@ fn cell(ui: &Ui, row: egui::Rect, w: &[f32; 5], col: usize, text: &str, font: Fo
     ui.painter().galley(egui::pos2(x, row.center().y - g.size().y / 2.0), g, color);
 }
 
+/// The first column: the icon, and the app's name over its package.
+fn name_cell(ui: &Ui, r: egui::Rect, a: &App, art: Option<&Art>, color: egui::Color32, t: &theme::Tokens) {
+    let icon = egui::Rect::from_center_size(egui::pos2(r.left() + 28.0, r.center().y), vec2(32.0, 32.0));
+    let (x, width) = (r.left() + ICON, (r.width() - ICON - PAD).max(0.0));
+    let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    match art.and_then(|a| a.small.as_ref()) {
+        Some(tex) => {
+            let mut m = egui::Image::new((tex.id(), icon.size())).corner_radius(8);
+            if a.disabled {
+                m = m.tint(egui::Color32::from_white_alpha(110));
+            }
+            m.paint_at(ui, icon);
+        }
+        None => {
+            painter.rect_filled(icon, 8, theme::glass(ui, 12.0));
+        }
+    }
+    let line = |text: &str, font, color, y: f32| {
+        let g = theme::cut(ui, text, font, color, width, 1);
+        painter.galley(egui::pos2(x, y - g.size().y / 2.0), g, color);
+    };
+    match art.and_then(|a| a.label.as_deref()) {
+        Some(label) => {
+            line(label, theme::medium(13.5), color, r.center().y - 8.5);
+            line(&a.package, FontId::proportional(11.5), t.text_weak, r.center().y + 9.0);
+        }
+        None => line(&a.package, ui_font(), color, r.center().y),
+    }
+}
+
 fn kind(a: &App, t: &theme::Tokens) -> (&'static str, egui::Color32) {
     match (a.disabled, a.system) {
         (true, _) => ("사용 중지", t.warn),
@@ -1376,6 +1480,7 @@ impl eframe::App for Rapps {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         os::sync_titlebar(&self.ctx, self.dark);
+        self.stage.set_renderer(frame.wgpu_render_state());
         self.draw(ui);
         if let Some(r) = self.wanted.take() {
             self.export(r, rfd::FileDialog::new().set_parent(frame));
@@ -1404,12 +1509,12 @@ impl eframe::App for Rapps {
 
 /// A decompiled folder in the workspace: click to choose it, double-click to open it.
 fn folder_row(ui: &mut Ui, p: &Project, chosen: bool, t: &theme::Tokens) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let name = p.name();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, ui.is_enabled(), chosen, &name));
-    let fill = if chosen { t.accent_bg } else if resp.hovered() || resp.has_focus() { t.control_hover } else { egui::Color32::TRANSPARENT };
+    let fill = theme::glass(ui, if chosen { 20.0 } else if resp.hovered() || resp.has_focus() { 11.0 } else { 0.0 });
     let painter = ui.painter();
-    painter.rect_filled(r, 4, fill);
+    painter.rect_filled(r, 10, fill);
     if chosen {
         painter.text(r.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, icons::CHECK, FontId::new(12.0, egui::FontFamily::Name("icons".into())), t.accent);
     }
@@ -1784,7 +1889,8 @@ mod tests {
             w.frame(vec![]);
             let at = |label| find(&w.shapes, label).unwrap_or_else(|| panic!("{label} at {width}"));
             assert!(at("삭제").x < width && at("삭제").y < 700.0, "always in reach");
-            (at("분석").y - at("수정과 설치").y).abs() < 1.0
+            assert!(at("컴파일 후 설치").x < width);
+            (at("디컴파일 (-r)").y - at("APK 폴더 콘솔").y).abs() < 1.0
         };
         assert!(across(1100.0));
         assert!(!across(420.0));
@@ -1818,9 +1924,31 @@ mod tests {
     }
 
     #[test]
+    fn the_3d_view_can_be_turned_off() {
+        let dir = std::env::temp_dir().join(format!("rapps-flat-{}", std::process::id()));
+        let start = || Win::with_file(vec2(1100.0, 700.0), Some(dir.join("columns.txt")));
+        let mut w = start();
+        assert!(w.app.depth);
+        w.click(icons::SETTINGS);
+        w.click("앱을 입체로 보여주기");
+        assert!(!w.app.depth && w.app.setup.as_ref().unwrap().error.is_empty());
+        let mut w = start();
+        assert!(!w.app.depth, "kept after a restart");
+        w.click(icons::SETTINGS);
+        w.click("앱을 입체로 보여주기");
+        assert!(start().app.depth);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn workspace_follows_the_phone() {
         let mut w = Win::with_work(Some(work::How::Su));
-        assert!(find(&w.shapes, "/data/user/10/com.example.app003").is_some());
+        let at = find(&w.shapes, "데이터 폴더 콘솔").unwrap();
+        w.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..15 {
+            w.frame(vec![]);
+        }
+        assert!(find(&w.shapes, "/data/user/10/com.example.app003").is_some(), "the folder it opens in");
         let id = w.app.load_id.load(Ordering::Relaxed);
         let mut left = w.app.apps.clone();
         let all = left.clone();

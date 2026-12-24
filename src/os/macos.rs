@@ -16,7 +16,7 @@ pub const JADX_FILE: &str = "이름이 jadx-gui인";
 pub const NO_JADX: &str = "디컴파일한 코드를 보려면 jadx가 필요합니다. 터미널에서 아래 명령으로 설치한 뒤 다시 시도하세요.";
 /// Installs jadx
 pub const JADX_INSTALL: Option<&str> = Some("brew install jadx");
-pub const SEARCH_HINT: &str = "패키지 이름 검색 (Cmd+F)";
+pub const SEARCH_HINT: &str = "앱 이름, 패키지 검색 (Cmd+F)";
 pub const REFRESH_HINT: &str = "새로 고침 (Cmd+R)";
 pub const REFRESH_KEY: &str = "Cmd+R";
 pub const NEW_LINE: &str = "\n";

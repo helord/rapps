@@ -2,13 +2,16 @@
 
 mod adb;
 mod app;
+mod art;
 mod case;
 mod export;
 mod icons;
 mod os;
 mod project;
+mod res;
 mod settings;
 mod sign;
+mod stage;
 mod theme;
 mod work;
 
@@ -16,6 +19,7 @@ use std::sync::Arc;
 
 /// For Korean and Latin alike: the same on every PC, and on a Mac in case its own fonts are missing.
 static PRETENDARD: &[u8] = include_bytes!("../assets/Pretendard-Regular.otf");
+static MEDIUM: &[u8] = include_bytes!("../assets/Pretendard-Medium.otf");
 
 /// Pretendard and the system's fonts, each for what the one before lacks: the system's come first on
 /// a Mac. A system font for fixed-width text.
@@ -66,6 +70,11 @@ fn setup_fonts(ctx: &egui::Context) {
         list.insert(0, "symbols".to_owned());
     }
     fonts.families.insert(Name("icons".into()), list);
+    // The same on a Mac, whose own font files have no such cut to pick
+    fonts.font_data.insert("pretendard medium".to_owned(), Arc::new(egui::FontData::from_static(MEDIUM)));
+    let mut medium = fonts.families.get(&Proportional).cloned().unwrap_or_default();
+    medium.insert(0, "pretendard medium".to_owned());
+    fonts.families.insert(Name("medium".into()), medium);
     ctx.set_fonts(fonts);
 }
 

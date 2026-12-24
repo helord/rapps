@@ -5,7 +5,6 @@ mod set {
     pub const BACK: &str = "\u{E72B}";
     pub const CODE: &str = "\u{E943}";
     pub const FILE: &str = "\u{E8A5}";
-    pub const FOLDER: &str = "\u{E838}";
     pub const BUILD: &str = "\u{E90F}";
     pub const PHONE: &str = "\u{E8EA}";
     pub const DOWNLOAD: &str = "\u{E896}";
@@ -28,7 +27,7 @@ mod set {
 #[cfg(target_os = "macos")]
 mod set {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as REFRESH, ARROW_LEFT as BACK, CHECK, CODE, COPY, DEVICE_MOBILE as PHONE, DOWNLOAD_SIMPLE as DOWNLOAD, EXPORT, FILE_TEXT as FILE, FOLDER_OPEN as FOLDER, GEAR as SETTINGS, MOON, PACKAGE, SUN, TERMINAL_WINDOW as CONSOLE,
+        ARROW_CLOCKWISE as REFRESH, ARROW_LEFT as BACK, CHECK, CODE, COPY, DEVICE_MOBILE as PHONE, DOWNLOAD_SIMPLE as DOWNLOAD, EXPORT, FILE_TEXT as FILE, GEAR as SETTINGS, MOON, PACKAGE, SUN, TERMINAL_WINDOW as CONSOLE,
         WRENCH as BUILD,
     };
 

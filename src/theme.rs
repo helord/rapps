@@ -34,18 +34,18 @@ pub struct Tokens {
 }
 
 pub const DARK: Tokens = Tokens {
-    chrome: hex(0x1F2023),
-    canvas: hex(0x18191B),
-    faint: hex(0x25272A),
-    border: hex(0x313337),
-    control: hex(0x2B2D31),
-    control_hover: hex(0x35383D),
-    control_active: hex(0x404349),
-    text: hex(0xDDDFE2),
-    text_weak: hex(0x8E939A),
-    accent: hex(0x5B9BFF),
-    accent_bg: hex(0x23395B),
-    ok: hex(0x5FC28A),
+    chrome: hex(0x0E0F11),
+    canvas: hex(0x0B0C0E),
+    faint: hex(0x131417),
+    border: hex(0x1F2125),
+    control: hex(0x1A1B1F),
+    control_hover: hex(0x24262B),
+    control_active: hex(0x2E3036),
+    text: hex(0xECEDEF),
+    text_weak: hex(0x8E939B),
+    accent: hex(0x7FB0FF),
+    accent_bg: hex(0x1F2937),
+    ok: hex(0x59D499),
     warn: hex(0xE3A64B),
     error: hex(0xF0706A),
 };
@@ -117,13 +117,13 @@ pub fn visuals(dark: bool) -> Visuals {
     w.inactive.bg_fill = t.control;
     w.inactive.weak_bg_fill = t.control;
     // a hairline so unchecked checkboxes, empty text fields and text-less controls stay visible on the chrome
-    w.inactive.bg_stroke = Stroke::new(1.0, if dark { hex(0x44474D) } else { hex(0xC3C7CE) });
+    w.inactive.bg_stroke = Stroke::new(1.0, if dark { hex(0x2F3238) } else { hex(0xC3C7CE) });
     w.inactive.fg_stroke = Stroke::new(1.0, t.text);
     w.inactive.corner_radius = r4;
     w.inactive.expansion = 0.0;
     w.hovered.bg_fill = t.control_hover;
     w.hovered.weak_bg_fill = t.control_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, if dark { hex(0x575B62) } else { hex(0xB4B9C1) });
+    w.hovered.bg_stroke = Stroke::new(1.0, if dark { hex(0x454952) } else { hex(0xB4B9C1) });
     w.hovered.fg_stroke = Stroke::new(1.5, t.text);
     w.hovered.corner_radius = r4;
     w.hovered.expansion = 0.0;
@@ -192,25 +192,79 @@ pub fn cut(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, 
     ui.painter().layout_job(job)
 }
 
+/// The bold cut of the text font.
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+/// A thin layer over whatever is behind: light on dark, dark on light.
+pub fn glass(ui: &egui::Ui, alpha: f32) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_white_alpha(alpha as u8) } else { Color32::from_black_alpha((alpha * 0.8) as u8) }
+}
+
+/// A fact in a few words.
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let g = cut(ui, text, FontId::proportional(12.0), color, 180.0, 1);
+    let fill = glass(ui, 20.0);
+    egui::Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(9, 2)).show(ui, |ui| ui.label(g));
+}
+
+/// One of the main actions; `main` is the one to press first.
+pub fn pill(ui: &mut egui::Ui, icon: &str, name: &str, main: bool) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let (strong, back) = if dark { (Color32::WHITE, hex(0x0B0C0F)) } else { (hex(0x16181D), Color32::WHITE) };
+    let text = if main { back } else { strong };
+    let g = ui.painter().layout_no_wrap(name.to_owned(), medium(15.0), text);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 62.0, 48.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let up = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let press = if resp.is_pointer_button_down_on() { 0.82 } else { 0.92 + 0.08 * up };
+    let p = ui.painter();
+    if main {
+        p.rect_filled(r, 24, strong.lerp_to_gamma(back, 1.0 - press));
+    } else {
+        p.rect(r, 24, glass(ui, 18.0 + 16.0 * up), Stroke::new(1.0, glass(ui, 34.0 + 30.0 * up)), egui::StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(r.expand(3.0), 27, Stroke::new(1.5, tokens(dark).accent), egui::StrokeKind::Inside);
+    }
+    p.text(egui::pos2(r.left() + 27.0, r.center().y), egui::Align2::CENTER_CENTER, icon, icon_font(16.0), text);
+    p.galley(egui::pos2(r.left() + 43.0, r.center().y - g.size().y / 2.0), g, text);
+    resp
+}
+
+/// One of the other actions: an icon with its name below. What it does belongs in the tooltip.
+pub fn quick(ui: &mut egui::Ui, width: f32, icon: &str, name: &str) -> egui::Response {
+    let t = tokens(ui.visuals().dark_mode);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 70.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let up = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12) + resp.is_pointer_button_down_on() as u8 as f32 * 0.6;
+    let edge = if resp.has_focus() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, glass(ui, 14.0 + 24.0 * up)) };
+    let p = ui.painter();
+    p.rect(r, 14, glass(ui, 8.0 + 14.0 * up), edge, egui::StrokeKind::Inside);
+    p.text(egui::pos2(r.center().x, r.top() + 25.0), egui::Align2::CENTER_CENTER, icon, icon_font(18.0), t.text);
+    let name = cut(ui, name, FontId::proportional(12.5), t.text, width - 10.0, 1);
+    p.galley(egui::pos2(r.center().x - name.size().x / 2.0, r.top() + 43.0), name, t.text);
+    resp
+}
+
 /// Height of [`tile`].
 pub const TILE: f32 = 58.0;
 
-/// A wide button with an icon, a name and what it does; `main` is the one to press first.
-pub fn tile(ui: &mut egui::Ui, icon: &str, name: &str, about: &str, main: bool) -> egui::Response {
+/// A wide button with an icon, a name and what it does.
+pub fn tile(ui: &mut egui::Ui, icon: &str, name: &str, about: &str) -> egui::Response {
     let t = tokens(ui.visuals().dark_mode);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TILE), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
     let look = *ui.style().interact(&resp);
-    let (fill, text, weak) = if main {
-        let on = if ui.visuals().dark_mode { hex(0x0B1626) } else { Color32::WHITE };
-        let fill = if resp.is_pointer_button_down_on() { t.accent.gamma_multiply(0.8) } else if resp.hovered() { t.accent.gamma_multiply(0.9) } else { t.accent };
-        (fill, on, on)
-    } else {
-        (look.weak_bg_fill, t.text, t.text_weak)
-    };
-    let edge = if resp.has_focus() { Stroke::new(1.5, t.text) } else if main { Stroke::NONE } else { look.bg_stroke };
+    let (fill, text, weak) = (look.weak_bg_fill, t.text, t.text_weak);
+    let edge = if resp.has_focus() { Stroke::new(1.5, t.text) } else { look.bg_stroke };
     let p = ui.painter();
-    p.rect(r, 6, fill, edge, egui::StrokeKind::Inside);
+    p.rect(r, 8, fill, edge, egui::StrokeKind::Inside);
     p.text(egui::pos2(r.left() + 22.0, r.center().y), egui::Align2::CENTER_CENTER, icon, FontId::new(16.0, FontFamily::Name("icons".into())), text);
     let width = r.width() - 52.0;
     let name = cut(ui, name, FontId::proportional(14.0), text, width, 1);

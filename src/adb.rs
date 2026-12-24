@@ -175,6 +175,16 @@ pub fn shell(serial: &str, cmd: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// The bytes a command on the phone writes, unlike `shell` never changed on the way.
+pub fn exec(serial: &str, cmd: &str) -> io::Result<Vec<u8>> {
+    let mut s = connect()?;
+    request(&mut s, &format!("host:transport:{serial}"))?;
+    request(&mut s, &format!("exec:{cmd}"))?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out)?;
+    Ok(out)
+}
+
 pub fn current_user(serial: &str) -> io::Result<u32> {
     Ok(shell(serial, "am get-current-user")?.trim().parse().unwrap_or(0))
 }

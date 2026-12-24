@@ -7,7 +7,13 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 - 열 제목의 경계선을 끌어 너비 조절, 경계선을 더블클릭하면 내용에 맞춤. 너비는 `%APPDATA%\rapps\columns.txt`에 저장되고, 열 제목을 오른쪽 클릭하면 자동 너비로 되돌릴 수 있음
 - 긴 내용은 가로 스크롤(아래 스크롤바 또는 Shift+휠). 패키지 열은 왼쪽에 고정
 - 자동 너비는 지금 보이는 앱에 맞춤
-- 더블클릭하면 패키지 이름 복사, 오른쪽 클릭 메뉴로 APK 위치 복사
+- 오른쪽 클릭 메뉴로 패키지 이름과 APK 위치 복사
+- 앱을 더블클릭하면 작업창 열기(Esc로 돌아가기)
+  - **디컴파일**: APK를 `%TEMP%\rapps-decompile`에 복사해 jadx-gui로 열기
+  - **설치**: PC의 APK 설치 또는 덮어쓰기. split APK는 모두 함께 선택
+  - **삭제**: 앱과 데이터 삭제. 시스템 앱은 현재 사용자에게서만 제거
+  - **데이터 폴더 콘솔**: 앱의 데이터 폴더에서 `adb shell` 열기. root 권한이 있거나 디버그용 앱이어야 함. 현재 사용자가 0번이면 `/data/data`, 아니면 `/data/user/번호` 아래 폴더
+  - **APK 폴더 콘솔**: APK가 있는 폴더(`/data/app` 등)에서 `adb shell` 열기
 - 앱을 오른쪽 클릭 → **APK 추출**
   - **원본 추출**: 폰에 있는 APK(split 포함)를 고른 폴더 안의 새 폴더에 그대로 저장. 서명 유지
   - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
@@ -16,6 +22,7 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 
 - adb: 배포판에는 `platform-tools` 폴더로 들어 있습니다. PATH, Android SDK, 프로그램 옆 순으로 찾으므로 PC에 이미 adb가 있으면 그것을 씁니다.
 - Java: 단일 APK 추출에만 필요하며 배포판에는 `jre` 폴더로 들어 있습니다. 프로그램 옆 `jre` 폴더, `JAVA_HOME`, PATH, Android Studio 순으로 찾습니다.
+- jadx: 디컴파일에만 필요하며 배포판에 들어 있지 않습니다. PATH와 winget 설치 폴더에서 `jadx-gui`를 찾습니다.
 - 폰: 개발자 옵션 → USB 디버깅 켜기
 
 ## 빌드
@@ -58,11 +65,14 @@ $env:RAPPS_OUT = "결과를 저장할 폴더"
 cargo test phone -- --ignored --nocapture
 ```
 
+설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다.
+
 | 파일 | 내용 |
 |---|---|
 | `src/adb.rs` | adb 서버와 통신: 기기 추적, 앱 목록, 파일 복사 |
 | `src/app.rs` | 화면과 화면 테스트 |
 | `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
+| `src/work.rs` | 작업창 기능: 디컴파일, 설치, 삭제, 콘솔 |
 | `src/sign.rs` | APK 서명(v2) |
 | `src/settings.rs` | 열 너비 저장 |
 | `src/theme.rs` | rhex에서 가져온 테마 |

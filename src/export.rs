@@ -53,13 +53,13 @@ fn safe_name(s: &str) -> String {
 }
 
 /// Removes a folder of ours when dropped, unless it was kept.
-struct Folder(Option<PathBuf>);
+pub struct Folder(Option<PathBuf>);
 
 impl Folder {
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.0.as_deref().unwrap()
     }
-    fn keep(mut self) -> PathBuf {
+    pub fn keep(mut self) -> PathBuf {
         self.0.take().unwrap()
     }
 }
@@ -73,7 +73,7 @@ impl Drop for Folder {
 }
 
 /// Creates `dir/name`, or `dir/name (2)` and so on: never touches what is already there.
-fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
+pub fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
     for n in 1..1000 {
         let p = dir.join(if n == 1 { name.to_string() } else { format!("{name} ({n})") });
         match std::fs::create_dir(&p) {
@@ -85,12 +85,12 @@ fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
     Err(io::Error::other("같은 이름의 폴더가 너무 많습니다."))
 }
 
-fn work_folder() -> io::Result<Folder> {
+pub fn work_folder() -> io::Result<Folder> {
     static N: AtomicU32 = AtomicU32::new(0);
     new_folder(&std::env::temp_dir(), &format!("rapps-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn check(cancel: &AtomicBool) -> io::Result<()> {
+pub fn check(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "취소했습니다.")) } else { Ok(()) }
 }
 
@@ -113,7 +113,7 @@ pub fn find_java() -> Option<PathBuf> {
 }
 
 /// Copies the app's APK files into `dir`; returns their names.
-fn pull_all(r: &Request, remote: &[String], dir: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Vec<PathBuf>> {
+pub fn pull_all(r: &Request, remote: &[String], dir: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = Vec::new();
     for (i, path) in remote.iter().enumerate() {
         let name = safe_name(path.rsplit('/').next().unwrap_or(path));
@@ -183,17 +183,22 @@ fn put(from: &Path, dest: &Path) -> io::Result<()> {
 /// `work/in/*.apk` to `work/out.apk`. Relative names, so the folder may contain any characters.
 fn merge(java: &Path, work: &Path, cancel: &AtomicBool) -> io::Result<()> {
     std::fs::write(work.join("apkeditor.jar"), APKEDITOR)?;
-    let log = work.join("log.txt");
-    let out = File::create(&log)?;
+    let mut c = Command::new(java);
+    c.args(["-jar", "apkeditor.jar", "m", "-clean-meta", "-i", "in", "-o", "out.apk"]).current_dir(work);
+    let (ok, text) = run_logged(&mut c, &work.join("log.txt"), cancel)?;
+    if ok && work.join("out.apk").is_file() {
+        return Ok(());
+    }
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    Err(io::Error::other(format!("APK를 합치지 못했습니다.\n{}", lines[lines.len().saturating_sub(6)..].join("\n"))))
+}
+
+/// Runs a program without a window, stopping it on `cancel`; returns whether it succeeded and what
+/// it printed (kept in the file `log` meanwhile).
+pub fn run_logged(c: &mut Command, log: &Path, cancel: &AtomicBool) -> io::Result<(bool, String)> {
+    let out = File::create(log)?;
     let err = out.try_clone()?;
-    let mut child = Command::new(java)
-        .args(["-jar", "apkeditor.jar", "m", "-clean-meta", "-i", "in", "-o", "out.apk"])
-        .current_dir(work)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+    let mut child = c.stdin(Stdio::null()).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW).spawn()?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -205,12 +210,7 @@ fn merge(java: &Path, work: &Path, cancel: &AtomicBool) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    if status.success() && work.join("out.apk").is_file() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    Err(io::Error::other(format!("APK를 합치지 못했습니다.\n{}", lines[lines.len().saturating_sub(6)..].join("\n"))))
+    Ok((status.success(), String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned()))
 }
 
 #[cfg(test)]

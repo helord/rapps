@@ -1,0 +1,154 @@
+//! A decompiled app in a folder of its own, to be edited, compiled again and installed.
+//!
+//! ```text
+//! <root>\<package>-<version>\
+//!   original\       the APK files as they were on the phone
+//!   merged.apk      the parts as one APK (split apps only)
+//!   src\            smali, resources and manifest: this is what gets edited and compiled
+//!   <folder>-mod.apk  the compiled and signed result
+//!   project.txt     written last, marks a complete folder
+//! ```
+
+use crate::export::{self, Request};
+use crate::{adb, sign};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Project {
+    pub dir: PathBuf,
+    /// Package and version it was made from
+    pub stem: String,
+    /// Resources were decoded too (made without `-r`)
+    pub resources: bool,
+}
+
+/// Not in Documents: OneDrive often syncs that, and this is thousands of small files.
+pub fn default_root() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rapps")
+}
+
+fn java() -> io::Result<PathBuf> {
+    export::find_java().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Java를 찾지 못했습니다. Java를 설치하거나, 이 프로그램 옆의 jre 폴더에 넣어 주세요."))
+}
+
+fn apks(dir: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    all.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk"))).collect()
+}
+
+impl Project {
+    pub fn name(&self) -> String {
+        self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    pub fn src(&self) -> PathBuf {
+        self.dir.join("src")
+    }
+
+    /// The compiled APK.
+    pub fn output(&self) -> PathBuf {
+        self.dir.join(format!("{}-mod.apk", self.name()))
+    }
+
+    /// One APK with everything the app had on the phone.
+    pub fn whole(&self) -> io::Result<PathBuf> {
+        let merged = self.dir.join("merged.apk");
+        if merged.is_file() {
+            return Ok(merged);
+        }
+        apks(&self.dir.join("original")).pop().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "작업 폴더에 원본 APK가 없습니다."))
+    }
+
+    fn read(dir: PathBuf, package: &str) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join("project.txt")).ok()?;
+        let mut l = text.lines();
+        if l.next()? != package {
+            return None;
+        }
+        let (stem, mode) = (l.next()?.to_string(), l.next()?);
+        Some(Project { dir, stem, resources: mode == "xml" })
+    }
+}
+
+/// The app's projects in `root`, newest first.
+pub fn list(root: &Path, package: &str) -> Vec<Project> {
+    let all = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let mut v: Vec<Project> = all.filter_map(|e| Project::read(e.path(), package)).collect();
+    v.sort_by_cached_key(|p| std::cmp::Reverse(std::fs::metadata(p.dir.join("project.txt")).and_then(|m| m.modified()).ok()));
+    v
+}
+
+/// Copies the app from the phone and decompiles it into a new folder; an existing one is never
+/// touched. Nothing is left behind when it fails or is cancelled.
+pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Project> {
+    let java = java()?;
+    step("APK 위치 확인 중".to_string());
+    let remote = adb::apk_paths(&r.serial, &r.package)?;
+    std::fs::create_dir_all(root)?;
+    let folder = export::new_folder(root, &r.stem())?;
+    let dir = folder.path();
+    std::fs::create_dir(dir.join("original"))?;
+    let files = export::pull_all(r, &remote, &dir.join("original"), cancel, step)?;
+    let whole = if files.len() > 1 {
+        step(format!("APK {}개 합치는 중", files.len()));
+        export::apkeditor(&java, dir, &["m", "-clean-meta", "-i", "original", "-o", "merged.apk"], cancel, "APK를 합치지 못했습니다.")?;
+        "merged.apk".to_string()
+    } else {
+        format!("original/{}", files[0].file_name().unwrap_or_default().to_string_lossy())
+    };
+    step("디컴파일하는 중".to_string());
+    let mode = if resources { "xml" } else { "raw" };
+    export::apkeditor(&java, dir, &["d", "-t", mode, "-i", &whole, "-o", "src"], cancel, "디컴파일하지 못했습니다.")?;
+    export::check(cancel)?;
+    std::fs::write(dir.join("project.txt"), format!("{}\n{}\n{mode}\n", r.package, r.stem()))?;
+    Ok(Project { dir: folder.keep(), stem: r.stem(), resources })
+}
+
+/// Compiles `src` and signs the result with the key in `keys`.
+pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<PathBuf> {
+    let java = java()?;
+    if !p.src().is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("작업 폴더가 없습니다: {}", p.src().display())));
+    }
+    let signer = sign::Signer::load(keys)?;
+    step("컴파일하는 중".to_string());
+    const PART: &str = "build.part";
+    let part = p.dir.join(PART);
+    let run = || {
+        // The cache could hide an edit made within the clock's precision
+        export::apkeditor(&java, &p.dir, &["b", "-no-cache", "-f", "-i", "src", "-o", PART], cancel, "컴파일하지 못했습니다.")?;
+        export::check(cancel)?;
+        step("서명하는 중".to_string());
+        sign::sign(&part, &signer)?;
+        std::fs::rename(&part, p.output())
+    };
+    let r = run();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r.map(|_| p.output())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_complete_projects_of_the_app() {
+        let w = export::work_folder().unwrap();
+        for (name, text) in [("a", Some("com.x\ncom.x-1\nxml\n")), ("b", Some("com.x\ncom.x-1\nraw\n")), ("c", Some("com.y\ncom.y-1\nraw\n")), ("d", None), ("e", Some("com.x\n"))] {
+            let d = w.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            if let Some(t) = text {
+                std::fs::write(d.join("project.txt"), t).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let v = list(w.path(), "com.x");
+        assert_eq!(v.iter().map(|p| (p.name(), p.resources)).collect::<Vec<_>>(), [("b".to_string(), false), ("a".to_string(), true)]);
+        assert!(v[0].output().ends_with(r"b\b-mod.apk"));
+        assert!(list(&w.path().join("missing"), "com.x").is_empty());
+    }
+}

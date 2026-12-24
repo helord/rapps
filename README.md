@@ -9,9 +9,11 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 - 자동 너비는 지금 보이는 앱에 맞춤
 - 오른쪽 클릭 메뉴로 패키지 이름과 APK 위치 복사
 - 앱을 더블클릭하면 작업창 열기(Esc로 돌아가기)
-  - **디컴파일**: APK를 `%TEMP%\rapps-decompile`에 복사해 jadx-gui로 열기. 복사한 폴더는 **디컴파일 폴더 열기**로 확인
-  - **디컴파일 (-r)**: 리소스를 풀지 않고(`--no-res`) 코드만 열기. jadx의 원래 설정은 바뀌지 않음
-  - **설치**: PC의 APK 설치 또는 덮어쓰기. split APK는 모두 함께 선택
+  - **디컴파일**: 새 작업 폴더에 코드(smali)와 리소스를 풀고 jadx-gui로 열기. split APK는 하나로 합침
+  - **디컴파일 (-r)**: 리소스는 원본 그대로 두고 코드만 푼 뒤 폴더 열기. 코드만 고칠 때 알맞음
+  - **컴파일**: 작업 폴더의 `src`를 APK로 묶고 서명해 `폴더이름-mod.apk`로 저장
+  - **컴파일 후 설치**: 묶어서 바로 설치. 원래 앱은 서명이 달라 처음 한 번은 삭제해야 하며, 삭제하기 전에 물어봄
+  - **APK 설치**: PC의 APK 설치 또는 덮어쓰기. split APK는 모두 함께 선택
   - **삭제**: 앱과 데이터 삭제. 시스템 앱은 현재 사용자에게서만 제거
   - **데이터 폴더 콘솔**: 앱의 데이터 폴더에서 `adb shell` 열기. root 권한이 있거나 디버그용 앱이어야 함. 현재 사용자가 0번이면 `/data/data`, 아니면 `/data/user/번호` 아래 폴더
   - **APK 폴더 콘솔**: APK가 있는 폴더(`/data/app` 등)에서 `adb shell` 열기
@@ -22,8 +24,8 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 ## 준비
 
 - adb: 배포판에는 `platform-tools` 폴더로 들어 있습니다. PATH, Android SDK, 프로그램 옆 순으로 찾으므로 PC에 이미 adb가 있으면 그것을 씁니다.
-- Java: 단일 APK 추출에만 필요하며 배포판에는 `jre` 폴더로 들어 있습니다. 프로그램 옆 `jre` 폴더, `JAVA_HOME`, PATH, Android Studio 순으로 찾습니다.
-- jadx: 디컴파일에만 필요하며 배포판에 들어 있지 않습니다. 프로그램 옆 `jadx` 폴더, PATH, winget 설치 폴더에서 `jadx-gui`를 찾고, 없으면 설정(톱니바퀴)에서 파일을 지정합니다.
+- Java: 단일 APK 추출, 디컴파일, 컴파일에 필요하며 배포판에는 `jre` 폴더로 들어 있습니다. 프로그램 옆 `jre` 폴더, `JAVA_HOME`, PATH, Android Studio 순으로 찾습니다.
+- jadx: 디컴파일한 코드를 볼 때만 필요하며 배포판에 들어 있지 않습니다. 프로그램 옆 `jadx` 폴더, PATH, winget 설치 폴더에서 `jadx-gui`를 찾고, 없으면 설정(톱니바퀴)에서 파일을 지정합니다.
 - 폰: 개발자 옵션 → USB 디버깅 켜기
 
 ## 빌드
@@ -44,6 +46,15 @@ powershell -ExecutionPolicy Bypass -File bundle.ps1
 
 합친 APK는 처음 추출할 때 만들어 `%APPDATA%\rapps`에 보관하는 키로 서명합니다(APK Signature Scheme v2, Android 7 이상).
 
+## 작업 폴더
+
+디컴파일하면 `%USERPROFILE%\rapps\패키지-버전` 폴더가 생깁니다. 위치는 설정(톱니바퀴)에서 바꿀 수 있습니다. 다시 디컴파일해도 기존 폴더는 덮어쓰지 않습니다.
+
+- `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
+- `original`: 폰에 있던 APK 원본
+- `merged.apk`: split APK를 합친 것(split 앱만)
+- `폴더이름-mod.apk`: 컴파일한 결과
+
 ## 다른 PC에서 이어서 개발하기
 
 1. 설치할 것
@@ -56,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File bundle.ps1
 
 - `columns.txt`: 열 너비
 - `jadx.txt`: 설정에서 지정한 jadx-gui 위치
-- `jadx-no-res.json`: -r 디컴파일에 쓰는 jadx 설정 사본. 실행할 때마다 새로 복사
+- `projects.txt`: 설정에서 지정한 작업 폴더 위치
 - `signing-key.der`, `signing-cert.der`: 합친 APK의 서명 키. 새 PC에서 추출한 단일 APK를 예전 PC에서 추출한 것 위에 덮어 설치하려면 두 파일을 함께 옮겨야 합니다. 하나만 있거나 서로 맞지 않으면 기존 키를 덮어쓰지 않고 오류로 알립니다. 저장소에는 올리지 마세요.
 
 실제 폰으로 추출을 시험하려면(PowerShell):
@@ -68,16 +79,17 @@ $env:RAPPS_OUT = "결과를 저장할 폴더"
 cargo test phone -- --ignored --nocapture
 ```
 
-설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다.
+설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다. `RAPPS_EDIT`에 `원래글자=바꿀글자`를 적으면 디컴파일한 파일을 고친 뒤 컴파일합니다.
 
 | 파일 | 내용 |
 |---|---|
 | `src/adb.rs` | adb 서버와 통신: 기기 추적, 앱 목록, 파일 복사 |
 | `src/app.rs` | 화면과 화면 테스트 |
 | `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
-| `src/work.rs` | 작업창 기능: 디컴파일, 설치, 삭제, 콘솔 |
+| `src/project.rs` | 작업 폴더: 디컴파일과 컴파일(APKEditor 실행) |
+| `src/work.rs` | 작업창 기능: 설치, 삭제, 콘솔, jadx 열기 |
 | `src/sign.rs` | APK 서명(v2) |
-| `src/settings.rs` | 열 너비와 jadx 위치 저장 |
+| `src/settings.rs` | 열 너비, jadx와 작업 폴더 위치 저장 |
 | `src/theme.rs` | rhex에서 가져온 테마 |
 
 ## 포함된 프로그램

@@ -3,6 +3,7 @@
 mod adb;
 mod app;
 mod export;
+mod project;
 mod settings;
 mod sign;
 mod theme;

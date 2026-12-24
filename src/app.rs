@@ -33,6 +33,7 @@ enum Msg {
     Picked(Pick, PathBuf),
 }
 
+const REPLACING: &str = "설치된 앱 삭제 중";
 const GONE: &str = "기기에 설치되어 있지 않습니다.";
 
 /// A place to choose in the settings.
@@ -102,6 +103,8 @@ enum Act {
 struct Job {
     text: String,
     cancel: Arc<AtomicBool>,
+    /// Stopping it halfway would leave the phone without the app
+    finish: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,6 +166,8 @@ pub struct Rapps {
 
 /// Closing again after this long no longer waits for the export
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for a job that has to finish
+const FINISH_WAIT: Duration = Duration::from_secs(120);
 
 const COLS: [&str; 5] = ["패키지", "종류", "버전 코드", "설치한 곳", "APK 위치"];
 const MIN_COL: f32 = 48.0;
@@ -428,7 +433,7 @@ impl Rapps {
     /// Asks where to save, then exports, both away from the UI thread.
     fn export(&mut self, r: Request, dialog: rfd::FileDialog) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { text: "저장할 위치 선택 중".to_string(), cancel: cancel.clone() });
+        self.job = Some(Job { text: "저장할 위치 선택 중".to_string(), cancel: cancel.clone(), finish: false });
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let send = |m| {
@@ -465,7 +470,7 @@ impl Rapps {
     /// Runs a task away from the UI thread. `f` returns `None` when no file was chosen.
     fn run_task(&mut self, task: Task, text: &str, f: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> std::io::Result<Option<String>> + Send + 'static) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone() });
+        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone(), finish: task == Task::BuildInstall && text == REPLACING });
         self.note.clear();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -536,6 +541,10 @@ impl Rapps {
         self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| {
             let p = project::create(&r, &root, resources, cancel, step)?;
             show_project(&p, jadx.as_deref())?;
+            // It can still be read, and jadx shows the whole app
+            if p.incomplete().is_some() {
+                return Ok(Some("디컴파일했습니다. 이 앱은 '디컴파일 (-r)'로 만든 폴더로만 다시 컴파일할 수 있습니다.".to_string()));
+            }
             Ok(Some(format!("디컴파일했습니다: {}", p.dir.display())))
         });
     }
@@ -883,7 +892,7 @@ impl Rapps {
                 }
             }
             Ask::Again(p) => self.decompile(p.resources),
-            Ask::Replace(apk) => self.run_task(Task::BuildInstall, "설치된 앱 삭제 중", move |cancel, step| {
+            Ask::Replace(apk) => self.run_task(Task::BuildInstall, REPLACING, move |cancel, step| {
                 export::check(cancel)?;
                 work::remove(&serial, &app)?;
                 // From here on the app is gone: finish even when cancelled
@@ -1351,8 +1360,8 @@ impl eframe::App for Rapps {
     fn on_exit(&mut self) {
         if let Some(j) = self.job.as_ref().filter(|_| self.closing.is_none()) {
             j.cancel.store(true, Ordering::Relaxed);
-            let start = Instant::now();
-            while self.job.is_some() && start.elapsed() < CLOSE_WAIT {
+            let (start, wait) = (Instant::now(), if j.finish { FINISH_WAIT } else { CLOSE_WAIT });
+            while self.job.is_some() && start.elapsed() < wait {
                 self.poll();
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1591,7 +1600,7 @@ mod tests {
         assert!(!w.commands.contains(&CancelClose), "nothing to wait for");
 
         let cancel = Arc::new(AtomicBool::new(false));
-        w.app.job = Some(Job { text: String::new(), cancel: cancel.clone() });
+        w.app.job = Some(Job { text: String::new(), cancel: cancel.clone(), finish: false });
         for _ in 0..2 {
             w.close();
             assert!(w.commands.contains(&CancelClose), "an impatient second click waits too");
@@ -1606,7 +1615,7 @@ mod tests {
         assert!(!w.commands.contains(&CancelClose), "now it really closes");
 
         // An export that does not stop cannot hold the window forever
-        w.app.job = Some(Job { text: String::new(), cancel });
+        w.app.job = Some(Job { text: String::new(), cancel, finish: false });
         w.app.closing = Instant::now().checked_sub(CLOSE_WAIT);
         w.close();
         assert!(!w.commands.contains(&CancelClose));
@@ -1674,7 +1683,7 @@ mod tests {
         assert!(ask(&w).is_none(), "Esc closes the question, not the workspace");
         assert!(w.app.job.is_none());
         // While something runs, nothing else can start
-        w.app.job = Some(Job { text: String::new(), cancel: Arc::default() });
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false });
         w.click("삭제");
         w.click("APK 설치");
         assert!(ask(&w).is_none() && w.app.install_on.is_none());
@@ -1708,7 +1717,7 @@ mod tests {
         w.key(egui::Key::Escape);
         assert!(w.app.job.is_none() && w.app.work.is_some());
         // A click chooses, but not under a running task, whose result belongs to the chosen one
-        w.app.job = Some(Job { text: String::new(), cancel: Arc::default() });
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false });
         w.click("one");
         assert_eq!(work(&w).0, "two");
         w.app.job = None;

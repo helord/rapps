@@ -70,6 +70,13 @@ impl Project {
         apks(&self.dir.join("original")).pop().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "작업 폴더에 원본 APK가 없습니다."))
     }
 
+    /// Why the compiled app would lack resources, if it would.
+    pub fn incomplete(&self) -> Option<String> {
+        let lost = case::lost(&self.whole().ok()?, &self.src()).ok()?;
+        let first = lost.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+        (!lost.is_empty()).then(|| format!("이름의 대소문자만 다른 리소스가 있는 앱이라 이 폴더로는 온전히 컴파일할 수 없습니다. '디컴파일 (-r)'로 만든 폴더를 쓰세요.\n{first}{}", if lost.len() > 4 { " ..." } else { "" }))
+    }
+
     fn read(dir: PathBuf, package: &str) -> Option<Self> {
         let text = std::fs::read_to_string(dir.join("project.txt")).ok()?;
         let mut l = text.lines();
@@ -127,8 +134,14 @@ pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String
     const PART: &str = "build.part";
     let part = p.dir.join(PART);
     let run = || {
-        // Folders made before this was done when decompiling
-        case::separate(&p.whole()?, &p.src())?;
+        // The original may be deleted: it is only needed for this
+        if let Ok(whole) = p.whole() {
+            // For folders made before this was done when decompiling
+            case::separate(&whole, &p.src())?;
+            if let Some(why) = p.incomplete() {
+                return Err(io::Error::other(why));
+            }
+        }
         // The cache could hide an edit made within the clock's precision
         export::apkeditor(&java, &p.dir, &["b", "-no-cache", "-f", "-i", "src", "-o", PART], cancel, "컴파일하지 못했습니다.")?;
         export::check(cancel)?;
@@ -146,6 +159,38 @@ pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the real APKEditor, on the real disk. testdata/case.apk has res/raw/zqa.txt and
+    /// res/raw/zQa.txt, resources whose names differ only in case.
+    #[test]
+    fn nothing_is_lost_to_names_that_differ_only_in_case() {
+        let Some(java) = export::find_java() else {
+            assert!(std::env::var_os("CI").is_none(), "no Java");
+            return;
+        };
+        let (w, go) = (export::work_folder().unwrap(), AtomicBool::new(false));
+        let make = |mode: &str| {
+            let dir = w.path().join(mode);
+            std::fs::create_dir_all(dir.join("original")).unwrap();
+            std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/case.apk"), dir.join("original/base.apk")).unwrap();
+            export::apkeditor(&java, &dir, &["d", "-t", mode, "-i", "original/base.apk", "-o", "src"], &go, "").unwrap();
+            Project::new(dir, "x".into(), mode == "xml")
+        };
+        let keys = w.path().join("keys");
+        // As left by a version that did not separate the files
+        let raw = make("raw");
+        let apk = build(&raw, &keys, &go, &|_| {}).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(apk).unwrap()).unwrap();
+        for (name, text) in [("res/raw/zqa.txt", "first"), ("res/raw/zQa.txt", "second")] {
+            assert_eq!(io::read_to_string(z.by_name(name).unwrap()).unwrap().trim(), text);
+        }
+        assert!(raw.incomplete().is_none());
+        let xml = make("xml");
+        assert!(build(&xml, &keys, &go, &|_| {}).unwrap_err().to_string().contains("zQa"), "says so instead of leaving one out");
+        // Without the original there is nothing to compare with
+        std::fs::remove_file(raw.dir.join("original/base.apk")).unwrap();
+        build(&raw, &keys, &go, &|_| {}).unwrap();
+    }
 
     #[test]
     fn lists_only_complete_projects_of_the_app() {

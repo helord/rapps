@@ -32,24 +32,57 @@ impl Signer {
         Ok(Signer { key, cert })
     }
 
-    /// The key kept in `dir`, or a new one stored there.
+    /// The key kept in `dir`, or a new one stored there when there is none. Files that are there
+    /// but cannot be used are an error: replacing them would lose the key for good.
     pub fn load(dir: &Path) -> io::Result<Self> {
         let (k, c) = (dir.join("signing-key.der"), dir.join("signing-cert.der"));
-        if let (Ok(key), Ok(cert)) = (std::fs::read(&k), std::fs::read(&c)) {
-            if let Ok(key) = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key.into(), ALG) {
+        let bad = |why: &str| {
+            other(format!(
+                "서명 키를 사용할 수 없습니다: {why}\n기존 키를 지키기 위해 새로 만들지 않았습니다. {} 폴더의 signing-key.der와 signing-cert.der를 원래 PC에서 함께 복사해 오세요. 새 키로 시작하려면 남아 있는 파일을 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+                dir.display()
+            ))
+        };
+        let read = |p: &Path| match std::fs::read(p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(bad(&e.to_string())),
+        };
+        match (read(&k)?, read(&c)?) {
+            (Some(key), Some(cert)) => {
+                let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key.into(), ALG).map_err(|_| bad("signing-key.der가 손상되었습니다."))?;
                 // Only a pair that belongs together gives a valid signature
                 let spki = key.subject_public_key_info();
-                if cert.windows(spki.len()).any(|w| w == spki) {
-                    return Ok(Signer { key, cert });
+                if !cert.windows(spki.len()).any(|w| w == spki) {
+                    return Err(bad("두 파일이 서로 맞지 않습니다."));
                 }
+                Ok(Signer { key, cert })
+            }
+            (Some(_), None) => Err(bad("signing-cert.der가 없습니다.")),
+            (None, Some(_)) => Err(bad("signing-key.der가 없습니다.")),
+            (None, None) => {
+                let s = Self::generate()?;
+                std::fs::create_dir_all(dir)?;
+                write_new(&k, &s.key.serialize_der())?;
+                if let Err(e) = write_new(&c, &s.cert) {
+                    // Half a pair would be refused next time
+                    let _ = std::fs::remove_file(&k);
+                    return Err(e);
+                }
+                Ok(s)
             }
         }
-        let s = Self::generate()?;
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(k, s.key.serialize_der())?;
-        std::fs::write(c, &s.cert)?;
-        Ok(s)
     }
+}
+
+/// Writes a file that must not exist yet; leaves nothing behind when that fails.
+fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let r = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
 }
 
 /// `data` behind its length.
@@ -171,6 +204,29 @@ pub fn sign(apk: &Path, s: &Signer) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_key_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("rapps-keys-{}", std::process::id()));
+        let (k, c) = (dir.join("signing-key.der"), dir.join("signing-cert.der"));
+        Signer::load(&dir).unwrap();
+        let (key, cert) = (std::fs::read(&k).unwrap(), std::fs::read(&c).unwrap());
+        let foreign = Signer::generate().unwrap().cert;
+        // (key file, certificate file) as found on disk
+        for (a, b) in [(Some(&key), None), (None, Some(&cert)), (Some(&key), Some(&foreign)), (Some(&b"damaged".to_vec()), Some(&cert))] {
+            for (p, v) in [(&k, a), (&c, b)] {
+                let _ = std::fs::remove_file(p);
+                if let Some(v) = v {
+                    std::fs::write(p, v).unwrap();
+                }
+            }
+            assert!(Signer::load(&dir).is_err());
+            assert_eq!((std::fs::read(&k).ok().as_ref(), std::fs::read(&c).ok().as_ref()), (a, b), "files are left alone");
+        }
+        std::fs::write(&k, &key).unwrap();
+        assert_eq!(Signer::load(&dir).unwrap().cert, cert, "usable again once both are back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn keeps_the_zip_and_replaces_an_old_signature() {

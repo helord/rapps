@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum Msg {
     Devices(Vec<Device>),
@@ -66,7 +66,12 @@ pub struct Rapps {
     wanted: Option<Request>,
     job: Option<Job>,
     result: Option<Result<export::Done, String>>,
+    /// When the user closed the window during an export; it closes once the export has cleaned up
+    closing: Option<Instant>,
 }
+
+/// Closing again after this long no longer waits for the export
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 const COLS: [&str; 5] = ["패키지", "종류", "버전 코드", "설치한 곳", "APK 위치"];
 const MIN_COL: f32 = 48.0;
@@ -135,6 +140,7 @@ impl Rapps {
             wanted: None,
             job: None,
             result: None,
+            closing: None,
         }
     }
 
@@ -237,6 +243,23 @@ impl Rapps {
                     }
                 }
             }
+        }
+    }
+
+    /// Runs before every frame, and also while the window is minimized.
+    fn tick(&mut self) {
+        self.poll();
+        if self.ctx.input(|i| i.viewport().close_requested()) {
+            // Exiting now would leave half-copied files and a running Java behind
+            if let Some(j) = &self.job {
+                if self.closing.is_none_or(|t| t.elapsed() < CLOSE_WAIT) {
+                    j.cancel.store(true, Ordering::Relaxed);
+                    self.closing.get_or_insert_with(Instant::now);
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
+        } else if self.closing.is_some() && self.job.is_none() {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -599,7 +622,7 @@ impl Rapps {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(if stopping { "취소하는 중" } else { &j.text }).truncate());
+                        ui.add(egui::Label::new(if self.closing.is_some() { "정리하고 닫는 중" } else if stopping { "취소하는 중" } else { &j.text }).truncate());
                     });
                 });
             });
@@ -681,7 +704,6 @@ fn installer(a: &App) -> &str {
 
 impl Rapps {
     fn draw(&mut self, ui: &mut Ui) {
-        self.poll();
         let shown = self.visible();
         let canvas = theme::tokens(self.dark).canvas;
         let narrow = ui.available_width() < NARROW;
@@ -699,6 +721,10 @@ impl Rapps {
 }
 
 impl eframe::App for Rapps {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick();
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         theme::sync_titlebar(&self.ctx, self.dark);
         self.draw(ui);
@@ -727,6 +753,7 @@ mod tests {
         size: egui::Vec2,
         time: f64,
         shapes: Vec<egui::epaint::ClippedShape>,
+        commands: Vec<egui::ViewportCommand>,
     }
 
     impl Win {
@@ -743,19 +770,35 @@ mod tests {
             app.apps = (0..300)
                 .map(|i| App { package: format!("com.example.app{i:03}"), system: false, disabled: false, version_code: Some("1".into()), installer: None, path: format!("/data/app/{}/base.apk", "x".repeat(100)) })
                 .collect();
-            let mut w = Win { ctx, app, size, time: 0.0, shapes: Vec::new() };
+            let mut w = Win { ctx, app, size, time: 0.0, shapes: Vec::new(), commands: Vec::new() };
             w.frame(vec![]);
             w.frame(vec![]);
             w
         }
 
         fn frame(&mut self, events: Vec<Event>) {
+            self.run(events, false);
+        }
+
+        /// A frame in which the user closes the window.
+        fn close(&mut self) {
+            self.run(vec![], true);
+        }
+
+        fn run(&mut self, events: Vec<Event>, close: bool) {
             self.time += 0.05;
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
             let app = &mut self.app;
             // No renderer here: the drawing output is dropped
-            let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            let mut out = self.ctx.run_ui(input, |ui| {
+                app.tick();
+                app.draw(ui);
+            });
             out.textures_delta.clear();
+            self.commands = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
             self.shapes = std::mem::take(&mut out.shapes);
         }
 
@@ -859,6 +902,35 @@ mod tests {
             assert_eq!((r.kind, r.serial.as_str(), r.package.as_str()), (kind, "S", "com.example.app003"));
             assert_eq!(r.stem(), "com.example.app003-1");
         }
+    }
+
+    #[test]
+    fn closing_waits_for_the_export() {
+        use egui::ViewportCommand::{CancelClose, Close};
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        w.close();
+        assert!(!w.commands.contains(&CancelClose), "nothing to wait for");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        w.app.job = Some(Job { text: String::new(), cancel: cancel.clone() });
+        for _ in 0..2 {
+            w.close();
+            assert!(w.commands.contains(&CancelClose), "an impatient second click waits too");
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+        w.frame(vec![]);
+        assert!(!w.commands.contains(&Close), "still cleaning up");
+        w.app.tx.send(Msg::Exported(None)).unwrap();
+        w.frame(vec![]);
+        assert!(w.commands.contains(&Close));
+        w.close();
+        assert!(!w.commands.contains(&CancelClose), "now it really closes");
+
+        // An export that does not stop cannot hold the window forever
+        w.app.job = Some(Job { text: String::new(), cancel });
+        w.app.closing = Instant::now().checked_sub(CLOSE_WAIT);
+        w.close();
+        assert!(!w.commands.contains(&CancelClose));
     }
 
     #[test]

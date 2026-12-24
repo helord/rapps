@@ -31,7 +31,7 @@ New-Item -ItemType Directory -Force "$out\platform-tools" | Out-Null
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') { Copy-Item "$adb\$f" "$out\platform-tools" }
 Copy-Item target\release\rapps.exe, README.md $out
 New-Item -ItemType Directory -Force "$out\assets" | Out-Null
-Copy-Item assets\APKEditor-LICENSE.txt "$out\assets"
+Copy-Item assets\APKEditor-LICENSE.txt, assets\Pretendard-LICENSE.txt "$out\assets"
 
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
 $zip = Join-Path $PSScriptRoot "dist\rapps-$version-windows-x64.zip"

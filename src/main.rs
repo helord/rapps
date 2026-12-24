@@ -12,7 +12,10 @@ mod work;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Windows fonts, as in rhex: Segoe UI + Malgun Gothic, Cascadia Mono / Consolas, Segoe icons.
+/// The same on every PC, for Korean and Latin alike.
+static PRETENDARD: &[u8] = include_bytes!("../assets/Pretendard-Regular.otf");
+
+/// Pretendard, then Windows fonts for what it lacks; Cascadia Mono / Consolas and Segoe icons.
 fn setup_fonts(ctx: &egui::Context) {
     use egui::FontFamily::{Monospace, Name, Proportional};
     let mut fonts = egui::FontDefinitions::default();
@@ -28,10 +31,13 @@ fn setup_fonts(ctx: &egui::Context) {
     let malgun = load("malgun", "malgun.ttf");
     let mono = load("mono", "CascadiaMono.ttf") || load("mono", "consola.ttf");
     let icons = load("segoe-icons", "SegoeIcons.ttf") || load("segoe-icons", "segmdl2.ttf");
+    fonts.font_data.insert("pretendard".to_owned(), Arc::new(egui::FontData::from_static(PRETENDARD)));
     let mut add = |fam: egui::FontFamily, name: &str, first: bool| {
         let f = fonts.families.entry(fam).or_default();
         f.insert(if first { 0 } else { f.len() }, name.to_owned());
     };
+    // Before Malgun Gothic, for the Korean text among fixed-width letters
+    add(Monospace, "pretendard", false);
     if malgun {
         add(Proportional, "malgun", true);
         add(Monospace, "malgun", false);
@@ -39,6 +45,7 @@ fn setup_fonts(ctx: &egui::Context) {
     if segoe {
         add(Proportional, "segoe-ui", true);
     }
+    add(Proportional, "pretendard", true);
     if mono {
         add(Monospace, "mono", true);
     }

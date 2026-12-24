@@ -9,17 +9,18 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 - 자동 너비는 지금 보이는 앱에 맞춤
 - 오른쪽 클릭 메뉴로 패키지 이름과 APK 위치 복사
 - 앱을 더블클릭하면 작업창 열기(Esc로 돌아가기)
+  - 아래쪽 **작업 폴더** 목록에서 컴파일할 폴더를 클릭해 선택, 더블클릭하면 폴더 열기. 작업 중에는 선택을 바꿀 수 없음
   - **디컴파일**: 새 작업 폴더에 코드(smali)와 리소스를 풀고 jadx-gui로 열기. split APK는 하나로 합침
   - **디컴파일 (-r)**: 리소스는 원본 그대로 두고 코드만 푼 뒤 폴더 열기. 코드만 고칠 때 알맞음
   - **컴파일**: 작업 폴더의 `src`를 APK로 묶고 서명해 `폴더이름-mod.apk`로 저장
   - **컴파일 후 설치**: 묶어서 바로 설치. 원래 앱은 서명이 달라 처음 한 번은 삭제해야 하며, 삭제하기 전에 물어봄
   - **APK 설치**: PC의 APK 설치 또는 덮어쓰기. split APK는 모두 함께 선택
   - **삭제**: 앱과 데이터 삭제. 시스템 앱은 현재 사용자에게서만 제거
+  - **APK 추출**: 누르면 두 가지 중에서 선택
+    - **원본 추출**: 폰에 있는 APK(split 포함)를 고른 폴더 안의 새 폴더에 그대로 저장. 서명 유지
+    - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
   - **데이터 폴더 콘솔**: 앱의 데이터 폴더에서 `adb shell` 열기. root 권한이 있거나 디버그용 앱이어야 함. 현재 사용자가 0번이면 `/data/data`, 아니면 `/data/user/번호` 아래 폴더
   - **APK 폴더 콘솔**: APK가 있는 폴더(`/data/app` 등)에서 `adb shell` 열기
-- 앱을 오른쪽 클릭 → **APK 추출**
-  - **원본 추출**: 폰에 있는 APK(split 포함)를 고른 폴더 안의 새 폴더에 그대로 저장. 서명 유지
-  - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
 
 ## 준비
 
@@ -107,6 +108,8 @@ cargo test phone -- --ignored --nocapture
 ## 포함된 프로그램
 
 [APKEditor](https://github.com/REAndroid/APKEditor) 1.4.9 (Apache License 2.0)가 실행 파일에 들어 있습니다. 배포할 때는 [라이선스](assets/APKEditor-LICENSE.txt)를 함께 넣어 주세요.
+
+화면 글꼴 [Pretendard](https://github.com/orioncactus/pretendard) 1.3.9 (SIL Open Font License 1.1)도 실행 파일에 들어 있습니다. 마찬가지로 [라이선스](assets/Pretendard-LICENSE.txt)를 함께 넣어 주세요.
 
 배포판의 `jre` 폴더는 OpenJDK(GPLv2 + Classpath Exception)에서 필요한 모듈만 뽑은 것이며, 라이선스는 `jre\legal`에 있습니다.
 

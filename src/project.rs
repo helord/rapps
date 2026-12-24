@@ -22,6 +22,10 @@ pub struct Project {
     pub stem: String,
     /// Resources were decoded too (made without `-r`)
     pub resources: bool,
+    /// When it was made, in the PC's time zone
+    pub made: String,
+    /// Compiled at least once
+    pub built: bool,
 }
 
 pub fn default_root() -> PathBuf {
@@ -37,7 +41,27 @@ fn apks(dir: &Path) -> Vec<PathBuf> {
     all.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk"))).collect()
 }
 
+/// A file's last change as `2026-01-31 09:05`, empty when unknown.
+fn changed(file: &Path) -> String {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let Ok(m) = std::fs::metadata(file) else { return String::new() };
+    let t = m.last_write_time();
+    let t = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all pointers are to live values; null means the current time zone
+    let ok = unsafe { FileTimeToSystemTime(&t, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) != 0 };
+    if ok { format!("{:04}-{:02}-{:02} {:02}:{:02}", here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute) } else { String::new() }
+}
+
 impl Project {
+    fn new(dir: PathBuf, stem: String, resources: bool) -> Self {
+        let mut p = Project { made: changed(&dir.join("project.txt")), dir, stem, resources, built: false };
+        p.built = p.output().is_file();
+        p
+    }
+
     pub fn name(&self) -> String {
         self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -67,7 +91,7 @@ impl Project {
             return None;
         }
         let (stem, mode) = (l.next()?.to_string(), l.next()?);
-        Some(Project { dir, stem, resources: mode == "xml" })
+        Some(Project::new(dir, stem, mode == "xml"))
     }
 }
 
@@ -102,7 +126,7 @@ pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, st
     export::apkeditor(&java, dir, &["d", "-t", mode, "-i", &whole, "-o", "src"], cancel, "디컴파일하지 못했습니다.")?;
     export::check(cancel)?;
     std::fs::write(dir.join("project.txt"), format!("{}\n{}\n{mode}\n", r.package, r.stem()))?;
-    Ok(Project { dir: folder.keep(), stem: r.stem(), resources })
+    Ok(Project::new(folder.keep(), r.stem(), resources))
 }
 
 /// Compiles `src` and signs the result with the key in `keys`.
@@ -148,6 +172,10 @@ mod tests {
         let v = list(w.path(), "com.x");
         assert_eq!(v.iter().map(|p| (p.name(), p.resources)).collect::<Vec<_>>(), [("b".to_string(), false), ("a".to_string(), true)]);
         assert!(v[0].output().ends_with(r"b\b-mod.apk"));
+        assert!(v[0].made.len() == 16 && v[0].made.starts_with("20"), "{}", v[0].made);
+        assert!(!v[0].built);
+        std::fs::write(v[0].output(), "").unwrap();
+        assert!(list(w.path(), "com.x")[0].built);
         assert!(list(&w.path().join("missing"), "com.x").is_empty());
     }
 }

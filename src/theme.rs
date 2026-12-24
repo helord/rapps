@@ -185,6 +185,44 @@ pub fn icon_button(glyph: &str, size: f32) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(glyph.to_string()).size(size).family(FontFamily::Name("icons".into()))).frame_when_inactive(false).min_size(Vec2::new(22.0, 20.0))
 }
 
+/// One line of text, or a few, cut with an ellipsis where it does not fit.
+pub fn cut(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = rows;
+    ui.painter().layout_job(job)
+}
+
+/// Height of [`tile`].
+pub const TILE: f32 = 58.0;
+
+/// A wide button with an icon, a name and what it does; `main` is the one to press first.
+pub fn tile(ui: &mut egui::Ui, icon: &str, name: &str, about: &str, main: bool) -> egui::Response {
+    let t = tokens(ui.visuals().dark_mode);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TILE), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let look = *ui.style().interact(&resp);
+    let (fill, text, weak) = if main {
+        let on = if ui.visuals().dark_mode { hex(0x0B1626) } else { Color32::WHITE };
+        let fill = if resp.is_pointer_button_down_on() { t.accent.gamma_multiply(0.8) } else if resp.hovered() { t.accent.gamma_multiply(0.9) } else { t.accent };
+        (fill, on, on)
+    } else {
+        (look.weak_bg_fill, t.text, t.text_weak)
+    };
+    let edge = if resp.has_focus() { Stroke::new(1.5, t.text) } else if main { Stroke::NONE } else { look.bg_stroke };
+    let p = ui.painter();
+    p.rect(r, 6, fill, edge, egui::StrokeKind::Inside);
+    p.text(egui::pos2(r.left() + 22.0, r.center().y), egui::Align2::CENTER_CENTER, icon, FontId::new(16.0, FontFamily::Name("icons".into())), text);
+    let width = r.width() - 52.0;
+    let name = cut(ui, name, FontId::proportional(14.0), text, width, 1);
+    let about_text = cut(ui, about, FontId::proportional(11.5), weak, width, 2);
+    let mut at = egui::pos2(r.left() + 42.0, r.center().y - (name.size().y + 1.0 + about_text.size().y) / 2.0);
+    let (gap, elided) = (name.size().y + 1.0, about_text.elided);
+    p.galley(at, name, text);
+    at.y += gap;
+    p.galley(at, about_text, weak);
+    if elided { resp.on_hover_text(about).on_disabled_hover_text(about) } else { resp }
+}
+
 /// A row of joined toggle buttons for a few choices (instead of radio buttons). Returns true if changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, cur: &mut T, items: &[(T, &str)]) -> bool {
     let t = tokens(ui.visuals().dark_mode);

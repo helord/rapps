@@ -159,7 +159,7 @@ pub fn run(r: &Request, dest: &Path, keys: &Path, cancel: &AtomicBool, step: &dy
     let signer = sign::Signer::load(keys)?;
     pull_all(r, &remote, &input, cancel, step)?;
     step(format!("APK {}개 합치는 중", remote.len()));
-    merge(&java, work.path(), cancel)?;
+    apkeditor(&java, work.path(), &["m", "-clean-meta", "-i", "in", "-o", "out.apk"], cancel, "APK를 합치지 못했습니다.")?;
     check(cancel)?;
     step("서명하는 중".to_string());
     let merged = work.path().join("out.apk");
@@ -180,17 +180,34 @@ fn put(from: &Path, dest: &Path) -> io::Result<()> {
     r
 }
 
-/// `work/in/*.apk` to `work/out.apk`. Relative names, so the folder may contain any characters.
-fn merge(java: &Path, work: &Path, cancel: &AtomicBool) -> io::Result<()> {
-    std::fs::write(work.join("apkeditor.jar"), APKEDITOR)?;
-    let mut c = Command::new(java);
-    c.args(["-jar", "apkeditor.jar", "m", "-clean-meta", "-i", "in", "-o", "out.apk"]).current_dir(work);
-    let (ok, text) = run_logged(&mut c, &work.join("log.txt"), cancel)?;
-    if ok && work.join("out.apk").is_file() {
-        return Ok(());
+/// Runs APKEditor in the folder `dir`. Names in `args` are relative to it, so its path may contain
+/// any characters. `fail` starts the message when it does not succeed.
+pub fn apkeditor(java: &Path, dir: &Path, args: &[&str], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
+    let (jar, log) = (dir.join("apkeditor.jar"), dir.join("log.txt"));
+    let run = || {
+        std::fs::write(&jar, APKEDITOR)?;
+        run_logged(Command::new(java).args(["-jar", "apkeditor.jar"]).args(args).current_dir(dir), &log, cancel)
+    };
+    let r = run();
+    let _ = std::fs::remove_file(&jar);
+    let _ = std::fs::remove_file(&log);
+    let (ok, text) = r?;
+    if ok { Ok(()) } else { Err(io::Error::other(format!("{fail}\n{}", reason(&text)))) }
+}
+
+/// The lines that say what went wrong, without progress and stack trace.
+fn reason(text: &str) -> String {
+    // Stack traces are indented by a tab; a plain "at file:[line=3]" is what the user needs
+    let noise = |l: &str| l.trim().is_empty() || l.contains(" I: [") || l.starts_with('\t');
+    let text = text.split_once("ERROR:").map_or(text, |(_, t)| t);
+    let mut v: Vec<&str> = Vec::new();
+    for l in text.lines().filter(|l| !noise(l)).map(str::trim) {
+        if !v.contains(&l) {
+            v.push(l);
+        }
     }
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    Err(io::Error::other(format!("APK를 합치지 못했습니다.\n{}", lines[lines.len().saturating_sub(6)..].join("\n"))))
+    v.truncate(8);
+    v.join("\n")
 }
 
 /// Runs a program without a window, stopping it on `cancel`; returns whether it succeeded and what
@@ -224,6 +241,12 @@ mod tests {
             assert!(!s.is_empty() && !s.starts_with('.') && !s.contains(['\\', '/', ':']), "{bad} -> {s}");
         }
         assert_eq!(safe_name("split_config.arm64_v8a.apk"), "split_config.arm64_v8a.apk");
+    }
+
+    #[test]
+    fn reasons_without_the_noise() {
+        let log = "00.013 I: [BUILD] Building\n -i = src\nERROR:\njava.io.IOException: bad\nat src\\A.smali:[line=3]\n\tat a.b(C.java:1)\nCaused by: x\nCaused by: x\n\t... 10 more\n";
+        assert_eq!(reason(log), "java.io.IOException: bad\nat src\\A.smali:[line=3]\nCaused by: x");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use crate::adb::{self, App, Device, State};
 use crate::export::{self, Kind, Request};
+use crate::project::{self, Project};
 use crate::settings;
 use crate::theme;
 use crate::work::{self, Access};
@@ -26,8 +27,17 @@ enum Msg {
     Worked(Task, Option<Result<String, String>>),
     /// How to reach the data of app `.1` on phone `.0`
     Access(String, String, Result<Access, String>),
-    /// The file chosen as jadx-gui
-    Jadx(PathBuf),
+    /// The place chosen in the settings
+    Picked(Pick, PathBuf),
+}
+
+const GONE: &str = "기기에 설치되어 있지 않습니다.";
+
+/// A place to choose in the settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick {
+    Jadx,
+    Projects,
 }
 
 /// The open settings window.
@@ -41,6 +51,8 @@ struct Setup {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Task {
     Decompile,
+    Build,
+    BuildInstall,
     Install,
     Remove,
 }
@@ -50,10 +62,23 @@ struct Work {
     app: App,
     /// `None` while the phone is being asked
     access: Option<Result<Access, String>>,
-    /// Folder with the APKs copied for decompiling
-    folder: Option<PathBuf>,
-    /// Asking whether to remove the app
-    confirm: bool,
+    /// Not on the phone any more; the workspace stays, to install it again
+    gone: bool,
+    /// The app's decompiled folders, newest first
+    projects: Vec<Project>,
+    /// The one to compile
+    current: usize,
+    /// Asking what to do in the workspace
+    ask: Option<Ask>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Ask {
+    Remove,
+    /// This version is decompiled already: use that, or make another?
+    Again(Project),
+    /// Another signature is installed: remove the app and install this APK?
+    Replace(PathBuf),
 }
 
 /// What was clicked in the workspace.
@@ -63,6 +88,8 @@ enum Act {
     /// Without the resources
     DecompileCode,
     OpenFolder,
+    Build,
+    BuildInstall,
     Install,
     Remove,
     DataConsole,
@@ -115,16 +142,18 @@ pub struct Rapps {
     wanted: Option<Request>,
     job: Option<Job>,
     result: Option<Result<export::Done, String>>,
-    /// Title for a failed `result`
-    failed: &'static str,
+    /// Title for `result`
+    title: &'static str,
     work: Option<Work>,
     /// Phone to install on, once the window is at hand for the file dialog
     install_on: Option<String>,
     /// jadx-gui chosen by the user; `None` = search for it
     jadx: Option<PathBuf>,
     setup: Option<Setup>,
-    /// Ask for the jadx-gui file, once the window is at hand
-    pick_jadx: bool,
+    /// Folder for the projects chosen by the user
+    projects: Option<PathBuf>,
+    /// Ask for a file or folder, once the window is at hand
+    pick: Option<Pick>,
     /// When the user closed the window during an export; it closes once the export has cleaned up
     closing: Option<Instant>,
 }
@@ -200,12 +229,13 @@ impl Rapps {
             wanted: None,
             job: None,
             result: None,
-            failed: "",
+            title: "",
             work: None,
             install_on: None,
-            jadx: file.as_deref().and_then(|f| settings::load_jadx(&f.with_file_name("jadx.txt"))),
+            jadx: file.as_deref().and_then(|f| settings::load_path(&f.with_file_name("jadx.txt"))),
+            projects: file.as_deref().and_then(|f| settings::load_path(&f.with_file_name("projects.txt"))),
             setup: None,
-            pick_jadx: false,
+            pick: None,
             closing: None,
         }
     }
@@ -291,28 +321,37 @@ impl Rapps {
                 }
                 Msg::Exported(r) => {
                     self.job = None;
-                    self.failed = "APK를 추출하지 못했습니다";
+                    self.title = if matches!(r, Some(Ok(_))) { "APK 추출 완료" } else { "APK를 추출하지 못했습니다" };
                     self.result = r;
                 }
                 Msg::Worked(task, r) => {
                     self.job = None;
-                    if task != Task::Decompile && self.ready() {
+                    if !matches!(task, Task::Decompile | Task::Build) && self.ready() {
                         self.load();
                     }
-                    if let (Task::Decompile, Some(w), Some(s)) = (task, &mut self.work, &self.selected) {
-                        w.folder = work::copied_to(&work::decompile_root(), s, &w.app);
-                    }
-                    match r {
-                        Some(Ok(note)) => self.note = note,
-                        Some(Err(e)) => {
-                            self.failed = match task {
+                    self.refresh_projects(task == Task::Decompile && matches!(r, Some(Ok(_))));
+                    let project = self.work.as_ref().and_then(|w| w.projects.get(w.current)).map(|p| p.output());
+                    match (r, project) {
+                        (Some(Ok(note)), Some(path)) if task == Task::Build => {
+                            self.title = "컴파일 완료";
+                            self.result = Some(Ok(export::Done { path, note }));
+                        }
+                        (Some(Ok(note)), _) => self.note = note,
+                        (Some(Err(e)), Some(apk)) if task == Task::BuildInstall && work::other_signature(&e) && self.work.as_ref().is_some_and(|w| !w.app.system) => {
+                            if let Some(w) = &mut self.work {
+                                w.ask = Some(Ask::Replace(apk));
+                            }
+                        }
+                        (Some(Err(e)), _) => {
+                            self.title = match task {
                                 Task::Decompile => "디컴파일하지 못했습니다",
-                                Task::Install => "설치하지 못했습니다",
+                                Task::Build => "컴파일하지 못했습니다",
+                                Task::BuildInstall | Task::Install => "설치하지 못했습니다",
                                 Task::Remove => "삭제하지 못했습니다",
                             };
                             self.result = Some(Err(e));
                         }
-                        None => {}
+                        (None, _) => {}
                     }
                 }
                 Msg::Access(serial, package, a) => {
@@ -322,9 +361,10 @@ impl Rapps {
                         }
                     }
                 }
-                Msg::Jadx(p) => {
+                Msg::Picked(Pick::Projects, p) => self.set_place(Pick::Projects, Some(p)),
+                Msg::Picked(Pick::Jadx, p) => {
                     if work::is_jadx(&p) {
-                        self.set_jadx(Some(p));
+                        self.set_place(Pick::Jadx, Some(p));
                     } else if let Some(s) = &mut self.setup {
                         s.error = "jadx-gui가 아닙니다. 이름이 jadx-gui로 시작하는 .exe나 .bat 파일을 고르세요.".to_string();
                     }
@@ -341,9 +381,14 @@ impl Rapps {
                             // The app may have been replaced or removed
                             if let Some(package) = self.work.as_ref().map(|w| w.app.package.clone()) {
                                 match self.apps.iter().find(|a| a.package == package).cloned() {
-                                    Some(a) if self.work.as_ref().is_some_and(|w| w.app == a) => {}
+                                    Some(a) if self.work.as_ref().is_some_and(|w| w.app == a && !w.gone) => {}
                                     Some(a) => self.open(a),
-                                    None => self.work = None,
+                                    None => {
+                                        if let Some(w) = &mut self.work {
+                                            w.gone = true;
+                                            w.ask = None;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -400,8 +445,10 @@ impl Rapps {
         let Some(serial) = self.selected.clone() else { return };
         let (tx, ctx, package) = (self.tx.clone(), self.ctx.clone(), app.package.clone());
         self.row = Some(package.clone());
-        let folder = work::copied_to(&work::decompile_root(), &serial, &app);
-        self.work = Some(Work { app, access: None, folder, confirm: false });
+        // The same app opened again after an install keeps its chosen folder
+        let (projects, current) = self.work.take().filter(|w| w.app.package == package).map(|w| (w.projects, w.current)).unwrap_or_default();
+        self.work = Some(Work { app, access: None, gone: false, projects, current, ask: None });
+        self.refresh_projects(false);
         std::thread::spawn(move || {
             let a = work::access(&serial, &package).map_err(|e| e.to_string());
             let _ = tx.send(Msg::Access(serial, package, a));
@@ -438,18 +485,63 @@ impl Rapps {
         self.setup = Some(Setup { jadx: work::find_jadx(self.jadx.as_deref()), error: error.to_string() });
     }
 
-    fn set_jadx(&mut self, jadx: Option<PathBuf>) {
-        let saved = self.file.as_deref().map_or(Ok(()), |f| settings::save_jadx(&f.with_file_name("jadx.txt"), jadx.as_deref()));
-        self.jadx = jadx;
+    fn set_place(&mut self, what: Pick, place: Option<PathBuf>) {
+        let (name, field) = match what {
+            Pick::Jadx => ("jadx.txt", &mut self.jadx),
+            Pick::Projects => ("projects.txt", &mut self.projects),
+        };
+        let saved = self.file.as_deref().map_or(Ok(()), |f| settings::save_path(&f.with_file_name(name), place.as_deref()));
+        *field = place;
+        self.refresh_projects(false);
         self.open_setup(&saved.err().map(|e| format!("설정을 저장하지 못했습니다: {e}")).unwrap_or_default());
     }
 
-    fn decompile(&mut self, r: Request, resources: bool) {
-        let Some(jadx) = work::find_jadx(self.jadx.as_deref()) else {
-            return self.open_setup("디컴파일하려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.");
-        };
-        let keep = settings::dir().unwrap_or_else(std::env::temp_dir);
-        self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| work::decompile(&r, &jadx, resources, &keep, cancel, step).map(Some));
+    fn root(&self) -> PathBuf {
+        self.projects.clone().unwrap_or_else(project::default_root)
+    }
+
+    /// Reads the app's projects again, keeping the chosen one unless `newest` is wanted.
+    fn refresh_projects(&mut self, newest: bool) {
+        let root = self.root();
+        let Some(w) = &mut self.work else { return };
+        let old = w.projects.get(w.current).map(|p| p.dir.clone()).filter(|_| !newest);
+        w.projects = project::list(&root, &w.app.package);
+        w.current = w.projects.iter().position(|p| Some(&p.dir) == old.as_ref()).unwrap_or(0);
+    }
+
+    /// The program that shows the code, or the settings to choose it.
+    fn need_jadx(&mut self) -> Option<PathBuf> {
+        let jadx = work::find_jadx(self.jadx.as_deref());
+        if jadx.is_none() {
+            self.open_setup("디컴파일한 코드를 보려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.");
+        }
+        jadx
+    }
+
+    /// Decompiles into a new folder, then opens jadx, or that folder when made without resources.
+    fn decompile(&mut self, resources: bool) {
+        let jadx = if resources { self.need_jadx() } else { None };
+        let (Some(w), Some(serial)) = (&self.work, self.selected.clone()) else { return };
+        if resources && jadx.is_none() {
+            return;
+        }
+        let r = Request { kind: Kind::Original, serial, package: w.app.package.clone(), version: w.app.version_code.clone() };
+        let root = self.root();
+        self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| {
+            let p = project::create(&r, &root, resources, cancel, step)?;
+            show_project(&p, jadx.as_deref())?;
+            Ok(Some(format!("디컴파일했습니다: {}", p.dir.display())))
+        });
+    }
+
+    fn build(&mut self, install: bool) {
+        let (Some(w), Some(serial)) = (&self.work, self.selected.clone()) else { return };
+        let Some(p) = w.projects.get(w.current).cloned() else { return };
+        let keys = settings::dir().unwrap_or_else(std::env::temp_dir);
+        self.run_task(if install { Task::BuildInstall } else { Task::Build }, "컴파일 준비 중", move |cancel, step| {
+            let apk = project::build(&p, &keys, cancel, step)?;
+            if install { work::install(&serial, &[apk], cancel, step).map(|_| Some("컴파일해서 설치했습니다.".to_string())) } else { Ok(Some("수정한 폴더를 APK로 묶고 서명했습니다.".to_string())) }
+        });
     }
 
     fn act(&mut self, act: Act) {
@@ -458,20 +550,26 @@ impl Rapps {
         let command = match act {
             Act::Decompile | Act::DecompileCode => {
                 let r = Request { kind: Kind::Original, serial, package: app.package, version: app.version_code };
-                return self.decompile(r, act == Act::Decompile);
-            }
-            Act::OpenFolder => {
-                if let Some(d) = &w.folder {
-                    show_in_explorer(d);
+                let resources = act == Act::Decompile;
+                match w.projects.iter().find(|p| p.resources == resources && p.stem == r.stem()) {
+                    Some(p) => w.ask = Some(Ask::Again(p.clone())),
+                    None => self.decompile(resources),
                 }
                 return;
             }
+            Act::OpenFolder => {
+                if let Some(p) = w.projects.get(w.current) {
+                    show_in_explorer(&p.dir);
+                }
+                return;
+            }
+            Act::Build | Act::BuildInstall => return self.build(act == Act::BuildInstall),
             Act::Install => {
                 self.install_on = Some(serial);
                 return;
             }
             Act::Remove => {
-                w.confirm = true;
+                w.ask = Some(Ask::Remove);
                 return;
             }
             Act::DataConsole => match &w.access {
@@ -481,13 +579,13 @@ impl Rapps {
             Act::AppConsole => work::app_command(&app.path),
         };
         if let Err(e) = command.and_then(|c| work::open_console(&serial, &format!("rapps - {}", app.package), &c)) {
-            self.failed = "콘솔을 열지 못했습니다";
+            self.title = "콘솔을 열지 못했습니다";
             self.result = Some(Err(e.to_string()));
         }
     }
 
     fn work_toolbar(&mut self, ui: &mut Ui) {
-        let mut back = self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| !w.confirm) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut back = self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| w.ask.is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             back |= ui.add(theme::icon_button("\u{E72B}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
@@ -511,29 +609,33 @@ impl Rapps {
         let Some(w) = &self.work else { return };
         let a = &w.app;
         let (data, data_ok) = match &w.access {
+            _ if w.gone => (GONE.to_string(), false),
             None => ("폰의 권한을 확인하는 중입니다. 폰에 허용 창이 뜨면 허용해 주세요.".to_string(), false),
             Some(Err(e)) => (format!("권한을 확인하지 못했습니다: {e}"), false),
             Some(Ok(Access { how: None, .. })) => ("열 수 없습니다. root 권한이 있는 기기이거나 디버그용 앱이어야 합니다.".to_string(), false),
             Some(Ok(x)) => (work::data_dir(x.user, &a.package), true),
         };
+        let here = !w.gone;
+        let or_gone = |text| if here { text } else { GONE };
         let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
-        let (folder, has_folder) = match &w.folder {
-            Some(d) => (d.display().to_string(), true),
-            None => (format!("아직 없습니다. 디컴파일하면 APK가 {} 안에 복사됩니다.", work::decompile_root().display()), false),
-        };
+        let p = w.projects.get(w.current);
+        let folder = p.map_or_else(|| format!("아직 없습니다. 디컴파일하면 {} 안에 만들어집니다.", self.root().display()), |p| p.dir.display().to_string());
+        let (build, install) = if p.is_some() { ("작업 폴더의 src를 APK로 묶고 서명합니다.", "묶어서 이 기기에 바로 설치합니다.") } else { ("먼저 디컴파일하세요.", "먼저 디컴파일하세요.") };
         let rows = [
-            (Act::Decompile, "디컴파일", "APK를 PC로 복사해 jadx로 엽니다.", ready && free),
-            (Act::DecompileCode, "디컴파일 (-r)", "리소스는 풀지 않고 코드만 엽니다. 더 빠릅니다.", ready && free),
-            (Act::OpenFolder, "디컴파일 폴더 열기", folder.as_str(), has_folder),
-            (Act::Install, "설치", "PC의 APK를 설치하거나 덮어씁니다. 앱 데이터는 유지됩니다.", ready && free),
-            (Act::Remove, "삭제", remove, ready && free),
+            (Act::Decompile, "디컴파일", or_gone("코드(smali)와 리소스를 모두 풀고 jadx로 엽니다."), ready && free && here),
+            (Act::DecompileCode, "디컴파일 (-r)", or_gone("리소스는 원본 그대로 두고 코드만 풀어 폴더를 엽니다."), ready && free && here),
+            (Act::OpenFolder, "작업 폴더 열기", folder.as_str(), p.is_some()),
+            (Act::Build, "컴파일", build, p.is_some() && free),
+            (Act::BuildInstall, "컴파일 후 설치", install, p.is_some() && ready && free),
+            (Act::Install, "APK 설치", "PC의 APK를 설치하거나 덮어씁니다. 앱 데이터는 유지됩니다.", ready && free),
+            (Act::Remove, "삭제", or_gone(remove), ready && free && here),
             (Act::DataConsole, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
-            (Act::AppConsole, "APK 폴더 콘솔", work::app_dir(&a.path), ready),
+            (Act::AppConsole, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
         ];
-        let mut act = None;
+        let (mut act, mut choose) = (None, None);
         Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (name, value) in [("종류", kind(a, t).0), ("버전 코드", a.version_code.as_deref().unwrap_or("-")), ("설치한 곳", installer(a)), ("APK 위치", a.path.as_str())] {
+                for (name, value) in [("종류", or_gone(kind(a, t).0)), ("버전 코드", a.version_code.as_deref().unwrap_or("-")), ("설치한 곳", installer(a)), ("APK 위치", if here { a.path.as_str() } else { "-" })] {
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(vec2(80.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.set_min_width(80.0);
@@ -549,12 +651,26 @@ impl Rapps {
                             act = Some(what);
                         }
                         ui.add_space(6.0);
-                        ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
+                        if what == Act::OpenFolder && w.projects.len() > 1 {
+                            let name = |p: &Project| format!("{}{}", p.name(), if p.resources { "" } else { "  [-r]" });
+                            egui::ComboBox::from_id_salt("project").width(280.0).selected_text(p.map(name).unwrap_or_default()).show_ui(ui, |ui| {
+                                for (i, p) in w.projects.iter().enumerate() {
+                                    if ui.selectable_label(i == w.current, name(p)).clicked() {
+                                        choose = Some(i);
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
+                        }
                     });
                     ui.add_space(4.0);
                 }
             });
         });
+        if let (Some(i), Some(w)) = (choose, &mut self.work) {
+            w.current = i;
+        }
         if let Some(what) = act {
             self.act(what);
         }
@@ -569,7 +685,8 @@ impl Rapps {
     fn setup_dialog(&mut self) {
         let Some(s) = &self.setup else { return };
         let t = theme::tokens(self.dark);
-        let (mut pick, mut auto, mut close) = (false, false, false);
+        let root = self.root();
+        let (mut pick, mut reset, mut close) = (None, None, false);
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
         let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 520.0));
@@ -590,60 +707,103 @@ impl Rapps {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                pick = ui.button("찾아보기...").clicked();
-                auto = ui.add_enabled(self.jadx.is_some(), egui::Button::new("자동으로 찾기")).clicked();
+                if ui.button("찾아보기...").clicked() {
+                    pick = Some(Pick::Jadx);
+                }
+                if ui.add_enabled(self.jadx.is_some(), egui::Button::new("자동으로 찾기")).clicked() {
+                    reset = Some(Pick::Jadx);
+                }
             });
             ui.add_space(14.0);
-            ui.label(RichText::new("디컴파일 폴더").strong());
-            let root = work::decompile_root();
+            ui.label(RichText::new("작업 폴더 위치").strong());
             ui.add(egui::Label::new(RichText::new(root.display().to_string()).color(t.text_weak)).wrap());
             ui.add_space(4.0);
-            if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
-                show_in_explorer(&root);
-            }
+            ui.horizontal(|ui| {
+                if ui.button("위치 바꾸기...").clicked() {
+                    pick = Some(Pick::Projects);
+                }
+                if ui.add_enabled(self.projects.is_some(), egui::Button::new("기본 위치로")).clicked() {
+                    reset = Some(Pick::Projects);
+                }
+                if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
+                    show_in_explorer(&root);
+                }
+            });
             ui.add_space(14.0);
             close = ui.button("닫기").clicked();
         });
         if close || modal.should_close() {
             self.setup = None;
-        } else if pick {
-            self.pick_jadx = true;
-        } else if auto {
-            self.set_jadx(None);
+        } else if pick.is_some() {
+            self.pick = pick;
+        } else if let Some(what) = reset {
+            self.set_place(what, None);
         }
     }
 
-    /// Asks before removing the app.
-    fn remove_dialog(&mut self) {
-        let Some(w) = self.work.as_mut().filter(|w| w.confirm) else { return };
+    /// The question the workspace is asking.
+    fn ask_dialog(&mut self) {
+        let Some((w, ask)) = self.work.as_ref().and_then(|w| Some((w, w.ask.clone()?))) else { return };
         let t = theme::tokens(self.dark);
-        let phone = self.devices.iter().flatten().find(|d| Some(&d.serial) == self.selected.as_ref()).map(|d| format!("{} ({})", d.name(), d.serial)).unwrap_or_default();
-        let (mut yes, mut no) = (false, false);
+        let (app, phone) = (w.app.clone(), self.device().map(|d| format!("{} ({})", d.name(), d.serial)).unwrap_or_default());
+        let (title, detail, text, choices): (_, _, _, &[&str]) = match &ask {
+            Ask::Remove if app.system => ("이 앱을 삭제할까요?", phone, "시스템 앱을 현재 사용자에게서 제거합니다. 기기가 제대로 동작하지 않을 수 있습니다.", &["앱 삭제"]),
+            Ask::Remove => ("이 앱을 삭제할까요?", phone, "모든 사용자에게서 앱과 데이터가 삭제되며 되돌릴 수 없습니다.", &["앱 삭제"]),
+            Ask::Again(p) => ("이미 디컴파일한 폴더가 있습니다", p.dir.display().to_string(), "새로 디컴파일해도 기존 폴더와 수정한 내용은 그대로 남습니다.", &["기존 폴더 사용", "새로 디컴파일"]),
+            Ask::Replace(_) => ("설치된 앱을 삭제하고 설치할까요?", phone, "설치된 앱과 서명이 달라 덮어쓸 수 없습니다. 삭제하면 모든 사용자의 앱 데이터가 사라지며 되돌릴 수 없습니다.", &["삭제하고 설치"]),
+        };
+        let (mut chosen, mut no) = (None, false);
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
-        let modal = egui::Modal::new(egui::Id::unique("remove app")).frame(frame).show(&self.ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("workspace question")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 460.0));
-            ui.label(RichText::new("이 앱을 삭제할까요?").size(16.0).strong());
+            ui.label(RichText::new(title).size(16.0).strong());
             ui.add_space(8.0);
-            ui.add(egui::Label::new(&w.app.package).wrap());
-            ui.add(egui::Label::new(RichText::new(phone).color(t.text_weak)).wrap());
+            ui.add(egui::Label::new(&app.package).wrap());
+            ui.add(egui::Label::new(RichText::new(detail).color(t.text_weak)).wrap());
             ui.add_space(4.0);
-            let text = if w.app.system { "시스템 앱을 현재 사용자에게서 제거합니다. 기기가 제대로 동작하지 않을 수 있습니다." } else { "모든 사용자에게서 앱과 데이터가 삭제되며 되돌릴 수 없습니다." };
-            ui.add(egui::Label::new(RichText::new(text).color(t.warn)).wrap());
+            let color = if matches!(ask, Ask::Again(_)) { t.text_weak } else { t.warn };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                yes = ui.button("앱 삭제").clicked();
+                for (i, c) in choices.iter().enumerate() {
+                    if ui.button(*c).clicked() {
+                        chosen = Some(i);
+                    }
+                }
                 no = ui.button("취소").clicked();
             });
         });
-        if yes || no || modal.should_close() {
-            w.confirm = false;
+        if chosen.is_some() || no || modal.should_close() {
+            if let Some(w) = &mut self.work {
+                w.ask = None;
+            }
         }
-        let app = w.app.clone();
-        if let (true, Some(serial)) = (yes && self.job.is_none(), self.selected.clone()) {
-            self.run_task(Task::Remove, "삭제하는 중", move |cancel, _| {
+        let (Some(i), Some(serial), None) = (chosen, self.selected.clone(), &self.job) else { return };
+        match ask {
+            Ask::Remove => self.run_task(Task::Remove, "삭제하는 중", move |cancel, _| {
                 export::check(cancel)?;
                 work::remove(&serial, &app).map(Some)
-            });
+            }),
+            Ask::Again(p) if i == 0 => {
+                if let Some(w) = &mut self.work {
+                    w.current = w.projects.iter().position(|x| x.dir == p.dir).unwrap_or(w.current);
+                }
+                let jadx = if p.resources { self.need_jadx() } else { None };
+                if p.resources && jadx.is_none() {
+                    return;
+                }
+                if let Err(e) = show_project(&p, jadx.as_deref()) {
+                    self.title = "열지 못했습니다";
+                    self.result = Some(Err(e.to_string()));
+                }
+            }
+            Ask::Again(p) => self.decompile(p.resources),
+            Ask::Replace(apk) => self.run_task(Task::BuildInstall, "설치된 앱 삭제 중", move |cancel, step| {
+                export::check(cancel)?;
+                work::remove(&serial, &app)?;
+                // From here on the app is gone: finish even when cancelled
+                work::install(&serial, &[apk], &AtomicBool::new(false), step).map(|_| Some("삭제하고 설치했습니다.".to_string())).map_err(|e| std::io::Error::other(format!("기존 앱은 삭제됐지만 새 APK를 설치하지 못했습니다. 원본은 작업 폴더의 original에 있습니다.\n\n{e}")))
+            }),
         }
     }
 
@@ -654,8 +814,7 @@ impl Rapps {
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
         let modal = egui::Modal::new(egui::Id::unique("export result")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 460.0));
-            let title = if r.is_ok() { "APK 추출 완료" } else { self.failed };
-            ui.label(RichText::new(title).size(16.0).strong());
+            ui.label(RichText::new(self.title).size(16.0).strong());
             ui.add_space(8.0);
             match r {
                 Ok(d) => {
@@ -1111,7 +1270,7 @@ impl Rapps {
         // The toolbar, or a phone picked in the panel, may have changed what is listed
         let shown = self.visible();
         egui::CentralPanel::default().frame(Frame::NONE.fill(canvas)).show(ui, |ui| if self.work.is_some() { self.work_page(ui) } else { self.list(ui, &shown) });
-        self.remove_dialog();
+        self.ask_dialog();
         self.setup_dialog();
         self.result_dialog();
     }
@@ -1131,18 +1290,32 @@ impl eframe::App for Rapps {
         if let Some(serial) = self.install_on.take() {
             self.install(serial, rfd::FileDialog::new().set_parent(frame));
         }
-        if std::mem::take(&mut self.pick_jadx) {
-            let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title("jadx-gui 파일 선택").add_filter("jadx-gui", &["exe", "bat"]);
-            if let Some(d) = self.setup.as_ref().and_then(|s| s.jadx.as_ref()).and_then(|p| p.parent()) {
-                dialog = dialog.set_directory(d);
-            }
+        if let Some(what) = self.pick.take() {
+            let dialog = rfd::FileDialog::new().set_parent(frame);
+            let (dialog, start) = match what {
+                Pick::Jadx => (dialog.set_title("jadx-gui 파일 선택").add_filter("jadx-gui", &["exe", "bat"]), self.setup.as_ref().and_then(|s| s.jadx.as_ref()).and_then(|p| p.parent()).map(|p| p.to_path_buf())),
+                Pick::Projects => (dialog.set_title("작업 폴더를 만들 위치 선택"), Some(self.root()).filter(|p| p.is_dir())),
+            };
+            let dialog = if let Some(d) = start { dialog.set_directory(d) } else { dialog };
             let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
             std::thread::spawn(move || {
-                if let Some(p) = dialog.pick_file() {
-                    let _ = tx.send(Msg::Jadx(p));
+                let p = if what == Pick::Jadx { dialog.pick_file() } else { dialog.pick_folder() };
+                if let Some(p) = p {
+                    let _ = tx.send(Msg::Picked(what, p));
                     ctx.request_repaint();
                 }
             });
+        }
+    }
+}
+
+/// Opens the code in jadx, or else the project's folder.
+fn show_project(p: &Project, jadx: Option<&std::path::Path>) -> std::io::Result<()> {
+    match jadx {
+        Some(j) => work::open_jadx(j, &p.whole()?),
+        None => {
+            show_in_explorer(&p.dir);
+            Ok(())
         }
     }
 }
@@ -1368,7 +1541,7 @@ mod tests {
         fn with_work(access: Option<work::How>) -> Self {
             let mut w = Win::new(vec2(1100.0, 700.0));
             let app = w.app.apps[3].clone();
-            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), folder: None, confirm: false });
+            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), gone: false, projects: Vec::new(), current: 0, ask: None });
             w.frame(vec![]);
             w
         }
@@ -1398,22 +1571,65 @@ mod tests {
     #[test]
     fn removing_asks_first() {
         let mut w = Win::with_work(None);
+        let ask = |w: &Win| w.app.work.as_ref().unwrap().ask.clone();
         w.click("삭제");
-        assert!(w.app.work.as_ref().unwrap().confirm && w.app.job.is_none());
+        assert!(ask(&w) == Some(Ask::Remove) && w.app.job.is_none());
         w.click("취소");
-        assert!(!w.app.work.as_ref().unwrap().confirm && w.app.job.is_none());
+        assert!(ask(&w).is_none() && w.app.job.is_none());
         w.click("삭제");
         w.key(egui::Key::Escape);
-        assert!(w.app.work.as_ref().is_some_and(|w| !w.confirm), "Esc closes the question, not the workspace");
+        assert!(ask(&w).is_none(), "Esc closes the question, not the workspace");
         assert!(w.app.job.is_none());
         // While something runs, nothing else can start
         w.app.job = Some(Job { text: String::new(), cancel: Arc::default() });
         w.click("삭제");
-        w.click("설치");
-        assert!(!w.app.work.as_ref().unwrap().confirm && w.app.install_on.is_none());
+        w.click("APK 설치");
+        assert!(ask(&w).is_none() && w.app.install_on.is_none());
         w.app.job = None;
-        w.click("설치");
+        w.click("APK 설치");
         assert_eq!(w.app.install_on.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn projects_in_the_workspace() {
+        let root = std::env::temp_dir().join(format!("rapps-projects-{}", std::process::id()));
+        let make = |name: &str, mode: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("project.txt"), format!("com.example.app003\ncom.example.app003-1\n{mode}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut w = Win::with_work(None);
+        w.app.projects = Some(root.clone());
+        w.click("컴파일");
+        assert!(w.app.job.is_none(), "nothing to compile yet");
+        make("one", "xml");
+        make("two", "raw");
+        w.app.refresh_projects(true);
+        let work = |w: &Win| w.app.work.as_ref().map(|w| (w.projects[w.current].name(), w.ask.clone())).unwrap();
+        assert_eq!(work(&w).0, "two", "newest first");
+        w.click("디컴파일");
+        assert!(matches!(work(&w).1, Some(Ask::Again(p)) if p.name() == "one"), "the one made the same way");
+        w.key(egui::Key::Escape);
+        w.click("디컴파일 (-r)");
+        assert!(matches!(work(&w).1, Some(Ask::Again(p)) if p.name() == "two"));
+        w.key(egui::Key::Escape);
+        assert!(w.app.job.is_none() && w.app.work.is_some());
+        // The chosen folder stays chosen; an older signature asks before anything is removed
+        w.app.work.as_mut().unwrap().current = 1;
+        w.app.refresh_projects(false);
+        assert_eq!(work(&w).0, "one");
+        let fail = || Some(Err("INSTALL_FAILED_UPDATE_INCOMPATIBLE".to_string()));
+        w.app.devices.as_mut().unwrap()[0].state = State::Offline;
+        w.app.tx.send(Msg::Worked(Task::BuildInstall, fail())).unwrap();
+        w.frame(vec![]);
+        assert_eq!(work(&w).1, Some(Ask::Replace(root.join("one").join("one-mod.apk"))));
+        assert!(w.app.job.is_none() && w.app.result.is_none());
+        w.app.work.as_mut().unwrap().ask = None;
+        w.app.work.as_mut().unwrap().app.system = true;
+        w.app.tx.send(Msg::Worked(Task::BuildInstall, fail())).unwrap();
+        w.frame(vec![]);
+        assert!(work(&w).1.is_none() && w.app.result.is_some(), "removing a system app would not help");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1425,11 +1641,11 @@ mod tests {
         let mut w = Win::with_file(vec2(1100.0, 700.0), Some(file.clone()));
         w.click("\u{E713}");
         w.click("찾아보기...");
-        assert!(w.app.pick_jadx);
-        w.app.tx.send(Msg::Jadx(dir.join("jadx.bat"))).unwrap();
+        assert!(w.app.pick == Some(Pick::Jadx));
+        w.app.tx.send(Msg::Picked(Pick::Jadx, dir.join("jadx.bat"))).unwrap();
         w.frame(vec![]);
         assert!(w.app.jadx.is_none() && !w.app.setup.as_ref().unwrap().error.is_empty(), "the command line jadx is refused");
-        w.app.tx.send(Msg::Jadx(jadx.clone())).unwrap();
+        w.app.tx.send(Msg::Picked(Pick::Jadx, jadx.clone())).unwrap();
         w.frame(vec![]);
         let s = w.app.setup.as_ref().unwrap();
         assert!(s.error.is_empty() && s.jadx.as_ref() == Some(&jadx));
@@ -1449,13 +1665,27 @@ mod tests {
         assert!(find(&w.shapes, "/data/user/10/com.example.app003").is_some());
         let id = w.app.load_id.load(Ordering::Relaxed);
         let mut left = w.app.apps.clone();
+        let all = left.clone();
         w.app.tx.send(Msg::Apps(id, Ok(left.clone()))).unwrap();
         w.frame(vec![]);
         assert!(w.app.work.as_ref().unwrap().access.is_some(), "unchanged");
         left.remove(3);
         w.app.tx.send(Msg::Apps(id, Ok(left))).unwrap();
         w.frame(vec![]);
-        assert!(w.app.work.is_none(), "removed");
+        assert!(w.app.work.as_ref().unwrap().gone, "removed, but the workspace stays");
+        // Only what works without the app is left
+        for name in ["디컴파일", "디컴파일 (-r)", "삭제", "APK 폴더 콘솔"] {
+            w.click(name);
+            let work = w.app.work.as_ref().unwrap();
+            assert!(work.ask.is_none() && w.app.job.is_none() && w.app.result.is_none(), "{name}");
+        }
+        w.click("APK 설치");
+        assert!(w.app.install_on.take().is_some());
+        // Installed again, even as exactly the same app
+        w.app.tx.send(Msg::Apps(id, Ok(all))).unwrap();
+        w.frame(vec![]);
+        assert!(!w.app.work.as_ref().unwrap().gone);
+        w.app.job = None;
         let mut w = Win::with_work(None);
         w.app.tx.send(Msg::Devices(vec![])).unwrap();
         w.frame(vec![]);

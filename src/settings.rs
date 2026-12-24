@@ -1,5 +1,6 @@
 //! Kept between runs in %APPDATA%\rapps: column widths in columns.txt (one line, a number per
-//! column or `-` for automatic) and the place of jadx-gui in jadx.txt, if the user chose one.
+//! column or `-` for automatic) and the places of jadx-gui (jadx.txt)
+//! and of the project folders (projects.txt), if the user chose one.
 
 use std::path::{Path, PathBuf};
 
@@ -38,21 +39,21 @@ pub fn save(path: &Path, w: &Widths) -> std::io::Result<()> {
     std::fs::write(path, line.join(" ") + "\n")
 }
 
-pub fn load_jadx(path: &Path) -> Option<PathBuf> {
+pub fn load_path(path: &Path) -> Option<PathBuf> {
     let s = std::fs::read_to_string(path).ok()?;
     let s = s.trim();
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
-/// `None` goes back to searching for it.
-pub fn save_jadx(path: &Path, jadx: Option<&Path>) -> std::io::Result<()> {
-    let Some(jadx) = jadx else {
+/// `None` goes back to the default.
+pub fn save_path(path: &Path, value: Option<&Path>) -> std::io::Result<()> {
+    let Some(value) = value else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     };
-    let text = jadx.to_str().ok_or_else(|| std::io::Error::other("경로에 저장할 수 없는 문자가 있습니다."))?;
+    let text = value.to_str().ok_or_else(|| std::io::Error::other("경로에 저장할 수 없는 문자가 있습니다."))?;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }

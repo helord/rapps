@@ -26,6 +26,16 @@ enum Msg {
     Worked(Task, Option<Result<String, String>>),
     /// How to reach the data of app `.1` on phone `.0`
     Access(String, String, Result<Access, String>),
+    /// The file chosen as jadx-gui
+    Jadx(PathBuf),
+}
+
+/// The open settings window.
+struct Setup {
+    /// The jadx-gui in use
+    jadx: Option<PathBuf>,
+    /// What is missing or went wrong
+    error: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +50,8 @@ struct Work {
     app: App,
     /// `None` while the phone is being asked
     access: Option<Result<Access, String>>,
+    /// Folder with the APKs copied for decompiling
+    folder: Option<PathBuf>,
     /// Asking whether to remove the app
     confirm: bool,
 }
@@ -48,6 +60,9 @@ struct Work {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     Decompile,
+    /// Without the resources
+    DecompileCode,
+    OpenFolder,
     Install,
     Remove,
     DataConsole,
@@ -105,6 +120,11 @@ pub struct Rapps {
     work: Option<Work>,
     /// Phone to install on, once the window is at hand for the file dialog
     install_on: Option<String>,
+    /// jadx-gui chosen by the user; `None` = search for it
+    jadx: Option<PathBuf>,
+    setup: Option<Setup>,
+    /// Ask for the jadx-gui file, once the window is at hand
+    pick_jadx: bool,
     /// When the user closed the window during an export; it closes once the export has cleaned up
     closing: Option<Instant>,
 }
@@ -176,13 +196,16 @@ impl Rapps {
             fit: None,
             fit_rows: Vec::new(),
             drawn: (0.0, [0.0; 5]),
-            file,
+            file: file.clone(),
             wanted: None,
             job: None,
             result: None,
             failed: "",
             work: None,
             install_on: None,
+            jadx: file.as_deref().and_then(|f| settings::load_jadx(&f.with_file_name("jadx.txt"))),
+            setup: None,
+            pick_jadx: false,
             closing: None,
         }
     }
@@ -276,6 +299,9 @@ impl Rapps {
                     if task != Task::Decompile && self.ready() {
                         self.load();
                     }
+                    if let (Task::Decompile, Some(w), Some(s)) = (task, &mut self.work, &self.selected) {
+                        w.folder = work::copied_to(&work::decompile_root(), s, &w.app);
+                    }
                     match r {
                         Some(Ok(note)) => self.note = note,
                         Some(Err(e)) => {
@@ -294,6 +320,13 @@ impl Rapps {
                         if self.selected.as_ref() == Some(&serial) && w.app.package == package {
                             w.access = Some(a);
                         }
+                    }
+                }
+                Msg::Jadx(p) => {
+                    if work::is_jadx(&p) {
+                        self.set_jadx(Some(p));
+                    } else if let Some(s) = &mut self.setup {
+                        s.error = "jadx-gui가 아닙니다. 이름이 jadx-gui로 시작하는 .exe나 .bat 파일을 고르세요.".to_string();
                     }
                 }
                 Msg::Apps(id, r) => {
@@ -367,7 +400,8 @@ impl Rapps {
         let Some(serial) = self.selected.clone() else { return };
         let (tx, ctx, package) = (self.tx.clone(), self.ctx.clone(), app.package.clone());
         self.row = Some(package.clone());
-        self.work = Some(Work { app, access: None, confirm: false });
+        let folder = work::copied_to(&work::decompile_root(), &serial, &app);
+        self.work = Some(Work { app, access: None, folder, confirm: false });
         std::thread::spawn(move || {
             let a = work::access(&serial, &package).map_err(|e| e.to_string());
             let _ = tx.send(Msg::Access(serial, package, a));
@@ -400,13 +434,37 @@ impl Rapps {
         });
     }
 
+    fn open_setup(&mut self, error: &str) {
+        self.setup = Some(Setup { jadx: work::find_jadx(self.jadx.as_deref()), error: error.to_string() });
+    }
+
+    fn set_jadx(&mut self, jadx: Option<PathBuf>) {
+        let saved = self.file.as_deref().map_or(Ok(()), |f| settings::save_jadx(&f.with_file_name("jadx.txt"), jadx.as_deref()));
+        self.jadx = jadx;
+        self.open_setup(&saved.err().map(|e| format!("설정을 저장하지 못했습니다: {e}")).unwrap_or_default());
+    }
+
+    fn decompile(&mut self, r: Request, resources: bool) {
+        let Some(jadx) = work::find_jadx(self.jadx.as_deref()) else {
+            return self.open_setup("디컴파일하려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.");
+        };
+        let keep = settings::dir().unwrap_or_else(std::env::temp_dir);
+        self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| work::decompile(&r, &jadx, resources, &keep, cancel, step).map(Some));
+    }
+
     fn act(&mut self, act: Act) {
         let (Some(w), Some(serial)) = (&mut self.work, self.selected.clone()) else { return };
         let app = w.app.clone();
         let command = match act {
-            Act::Decompile => {
+            Act::Decompile | Act::DecompileCode => {
                 let r = Request { kind: Kind::Original, serial, package: app.package, version: app.version_code };
-                return self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| work::decompile(&r, cancel, step).map(Some));
+                return self.decompile(r, act == Act::Decompile);
+            }
+            Act::OpenFolder => {
+                if let Some(d) = &w.folder {
+                    show_in_explorer(d);
+                }
+                return;
             }
             Act::Install => {
                 self.install_on = Some(serial);
@@ -429,13 +487,18 @@ impl Rapps {
     }
 
     fn work_toolbar(&mut self, ui: &mut Ui) {
-        let mut back = self.result.is_none() && self.work.as_ref().is_some_and(|w| !w.confirm) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut back = self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| !w.confirm) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             back |= ui.add(theme::icon_button("\u{E72B}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
-            if let Some(w) = &self.work {
-                ui.add(egui::Label::new(RichText::new(&w.app.package).size(15.0).strong()).truncate());
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.setup_button(ui);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(w) = &self.work {
+                        ui.add(egui::Label::new(RichText::new(&w.app.package).size(15.0).strong()).truncate());
+                    }
+                });
+            });
         });
         if back {
             self.work = None;
@@ -454,8 +517,14 @@ impl Rapps {
             Some(Ok(x)) => (work::data_dir(x.user, &a.package), true),
         };
         let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
+        let (folder, has_folder) = match &w.folder {
+            Some(d) => (d.display().to_string(), true),
+            None => (format!("아직 없습니다. 디컴파일하면 APK가 {} 안에 복사됩니다.", work::decompile_root().display()), false),
+        };
         let rows = [
             (Act::Decompile, "디컴파일", "APK를 PC로 복사해 jadx로 엽니다.", ready && free),
+            (Act::DecompileCode, "디컴파일 (-r)", "리소스는 풀지 않고 코드만 엽니다. 더 빠릅니다.", ready && free),
+            (Act::OpenFolder, "디컴파일 폴더 열기", folder.as_str(), has_folder),
             (Act::Install, "설치", "PC의 APK를 설치하거나 덮어씁니다. 앱 데이터는 유지됩니다.", ready && free),
             (Act::Remove, "삭제", remove, ready && free),
             (Act::DataConsole, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
@@ -488,6 +557,59 @@ impl Rapps {
         });
         if let Some(what) = act {
             self.act(what);
+        }
+    }
+
+    fn setup_button(&mut self, ui: &mut Ui) {
+        if ui.add(theme::icon_button("\u{E713}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("설정").clicked() {
+            self.open_setup("");
+        }
+    }
+
+    fn setup_dialog(&mut self) {
+        let Some(s) = &self.setup else { return };
+        let t = theme::tokens(self.dark);
+        let (mut pick, mut auto, mut close) = (false, false, false);
+        let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
+        let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(&self.ctx, |ui| {
+            ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 520.0));
+            ui.label(RichText::new("설정").size(16.0).strong());
+            if !s.error.is_empty() {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(&s.error).color(t.error)).wrap());
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("jadx-gui 위치").strong());
+            let text = match &s.jadx {
+                Some(p) => p.display().to_string(),
+                None => "찾지 못했습니다. jadx-gui로 시작하는 .exe나 .bat 파일을 지정해 주세요.".to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(if s.jadx.is_some() { t.text_weak } else { t.warn })).wrap());
+            if self.jadx.is_some() && self.jadx != s.jadx {
+                ui.add(egui::Label::new(RichText::new("지정한 파일이 없어져서 자동으로 찾았습니다.").color(t.warn)).wrap());
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                pick = ui.button("찾아보기...").clicked();
+                auto = ui.add_enabled(self.jadx.is_some(), egui::Button::new("자동으로 찾기")).clicked();
+            });
+            ui.add_space(14.0);
+            ui.label(RichText::new("디컴파일 폴더").strong());
+            let root = work::decompile_root();
+            ui.add(egui::Label::new(RichText::new(root.display().to_string()).color(t.text_weak)).wrap());
+            ui.add_space(4.0);
+            if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
+                show_in_explorer(&root);
+            }
+            ui.add_space(14.0);
+            close = ui.button("닫기").clicked();
+        });
+        if close || modal.should_close() {
+            self.setup = None;
+        } else if pick {
+            self.pick_jadx = true;
+        } else if auto {
+            self.set_jadx(None);
         }
     }
 
@@ -606,6 +728,7 @@ impl Rapps {
                     self.dark = !self.dark;
                     theme::apply(&self.ctx, self.dark);
                 }
+                self.setup_button(ui);
                 if !narrow {
                     let w = (ui.available_width() - 24.0).clamp(80.0, 320.0);
                     self.search_box(ui, w);
@@ -989,6 +1112,7 @@ impl Rapps {
         let shown = self.visible();
         egui::CentralPanel::default().frame(Frame::NONE.fill(canvas)).show(ui, |ui| if self.work.is_some() { self.work_page(ui) } else { self.list(ui, &shown) });
         self.remove_dialog();
+        self.setup_dialog();
         self.result_dialog();
     }
 }
@@ -1006,6 +1130,19 @@ impl eframe::App for Rapps {
         }
         if let Some(serial) = self.install_on.take() {
             self.install(serial, rfd::FileDialog::new().set_parent(frame));
+        }
+        if std::mem::take(&mut self.pick_jadx) {
+            let mut dialog = rfd::FileDialog::new().set_parent(frame).set_title("jadx-gui 파일 선택").add_filter("jadx-gui", &["exe", "bat"]);
+            if let Some(d) = self.setup.as_ref().and_then(|s| s.jadx.as_ref()).and_then(|p| p.parent()) {
+                dialog = dialog.set_directory(d);
+            }
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                if let Some(p) = dialog.pick_file() {
+                    let _ = tx.send(Msg::Jadx(p));
+                    ctx.request_repaint();
+                }
+            });
         }
     }
 }
@@ -1231,7 +1368,7 @@ mod tests {
         fn with_work(access: Option<work::How>) -> Self {
             let mut w = Win::new(vec2(1100.0, 700.0));
             let app = w.app.apps[3].clone();
-            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), confirm: false });
+            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), folder: None, confirm: false });
             w.frame(vec![]);
             w
         }
@@ -1277,6 +1414,33 @@ mod tests {
         w.app.job = None;
         w.click("설치");
         assert_eq!(w.app.install_on.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn choosing_jadx() {
+        let dir = std::env::temp_dir().join(format!("rapps-jadx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, jadx) = (dir.join("columns.txt"), dir.join("jadx-gui-1.0.0.exe"));
+        std::fs::write(&jadx, "").unwrap();
+        let mut w = Win::with_file(vec2(1100.0, 700.0), Some(file.clone()));
+        w.click("\u{E713}");
+        w.click("찾아보기...");
+        assert!(w.app.pick_jadx);
+        w.app.tx.send(Msg::Jadx(dir.join("jadx.bat"))).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.jadx.is_none() && !w.app.setup.as_ref().unwrap().error.is_empty(), "the command line jadx is refused");
+        w.app.tx.send(Msg::Jadx(jadx.clone())).unwrap();
+        w.frame(vec![]);
+        let s = w.app.setup.as_ref().unwrap();
+        assert!(s.error.is_empty() && s.jadx.as_ref() == Some(&jadx));
+        let mut w = Win::with_file(vec2(1100.0, 700.0), Some(file.clone()));
+        assert_eq!(w.app.jadx.as_ref(), Some(&jadx), "kept after a restart");
+        w.click("\u{E713}");
+        w.click("자동으로 찾기");
+        w.key(egui::Key::Escape);
+        assert!(w.app.setup.is_none() && w.app.jadx.is_none());
+        assert!(Win::with_file(vec2(1100.0, 700.0), Some(file)).app.jadx.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

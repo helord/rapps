@@ -85,7 +85,7 @@ rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를
 디컴파일하면 rapps 폴더 안에 `work\패키지-버전` 폴더가 생깁니다. 위치는 설정(톱니바퀴)에서 바꿀 수 있습니다. 다시 디컴파일해도 기존 폴더는 덮어쓰지 않습니다.
 
 - `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
-  - 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 `X6~1.xml`처럼 바꿔 저장합니다. 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다.
+  - 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 다른 이름으로 저장합니다(Windows는 `alias_7ccb4485`, Mac은 `X6-case1.xml`처럼). 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다. Mac에서는 리소스 이름 자체가 대소문자만 다른 앱을 `-r`로만 다시 컴파일할 수 있으며, 그때는 알려 줍니다.
 - `original`: 폰에 있던 APK 원본
 - `merged.apk`: split APK를 합친 것(split 앱만)
 - `폴더이름-mod.apk`: 컴파일한 결과

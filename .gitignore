@@ -1,0 +1,4 @@
+/target
+/dist
+# Signing keys never belong in the repository
+*.der

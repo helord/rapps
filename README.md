@@ -1,0 +1,75 @@
+# rapps
+
+USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 Windows 프로그램. 화면은 [rhex](https://github.com/helord/rhex)의 테마를 씁니다.
+
+- 폰 연결·해제·USB 디버깅 허용을 실시간으로 표시
+- 전체 / 설치한 앱 / 시스템 필터, 패키지 이름 검색
+- 열 제목의 경계선을 끌어 너비 조절, 경계선을 더블클릭하면 내용에 맞춤. 너비는 `%APPDATA%\rapps\columns.txt`에 저장되고, 열 제목을 오른쪽 클릭하면 자동 너비로 되돌릴 수 있음
+- 긴 내용은 가로 스크롤(아래 스크롤바 또는 Shift+휠)
+- 더블클릭하면 패키지 이름 복사, 오른쪽 클릭 메뉴로 APK 위치 복사
+- 앱을 오른쪽 클릭 → **APK 추출**
+  - **원본 추출**: 폰에 있는 APK(split 포함)를 고른 폴더 안의 새 폴더에 그대로 저장. 서명 유지
+  - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
+
+## 준비
+
+- adb: 배포판에는 `platform-tools` 폴더로 들어 있습니다. PATH, Android SDK, 프로그램 옆 순으로 찾으므로 PC에 이미 adb가 있으면 그것을 씁니다.
+- Java: 단일 APK 추출에만 필요하며 배포판에는 `jre` 폴더로 들어 있습니다. 프로그램 옆 `jre` 폴더, `JAVA_HOME`, PATH, Android Studio 순으로 찾습니다.
+- 폰: 개발자 옵션 → USB 디버깅 켜기
+
+## 빌드
+
+```
+cargo build --release
+```
+
+결과: `target\release\rapps.exe`
+
+배포용 묶음(프로그램 + adb + 줄인 Java)은 JDK와 Android platform-tools가 있는 PC에서 만듭니다. 결과는 `dist` 폴더에 생깁니다.
+
+```
+powershell -ExecutionPolicy Bypass -File bundle.ps1
+```
+
+목록은 폰의 현재 사용자 기준이며 보안 폴더와 업무 프로필의 앱은 나오지 않습니다.
+
+합친 APK는 처음 추출할 때 만들어 `%APPDATA%\rapps`에 보관하는 키로 서명합니다(APK Signature Scheme v2, Android 7 이상).
+
+## 다른 PC에서 이어서 개발하기
+
+1. 설치할 것
+   - [Rust](https://rustup.rs) 1.95 이상(MSVC)과 Visual Studio Build Tools의 "C++를 사용한 데스크톱 개발"
+   - `bundle.ps1`로 배포판을 만들 때만: JDK 25(Temurin에서 확인)와 Android platform-tools
+2. 이 저장소를 받아 `cargo run`으로 실행, `cargo test`로 테스트. APKEditor는 `assets`에 들어 있어 따로 받지 않아도 됩니다.
+3. `target`과 `dist`는 저장소에 없습니다. 각각 `cargo build --release`와 `bundle.ps1`로 다시 만듭니다.
+
+저장소에 없는 개인 파일은 `%APPDATA%\rapps`에 있습니다. 없어도 새로 만들어집니다.
+
+- `columns.txt`: 열 너비
+- `signing-key.der`, `signing-cert.der`: 합친 APK의 서명 키. 새 PC에서 추출한 단일 APK를 예전 PC에서 추출한 것 위에 덮어 설치하려면 두 파일을 함께 옮겨야 합니다. 저장소에는 올리지 마세요.
+
+실제 폰으로 추출을 시험하려면(PowerShell):
+
+```
+$env:RAPPS_SERIAL = "adb devices에 나온 시리얼"
+$env:RAPPS_PACKAGE = "패키지 이름"
+$env:RAPPS_OUT = "결과를 저장할 폴더"
+cargo test phone -- --ignored --nocapture
+```
+
+| 파일 | 내용 |
+|---|---|
+| `src/adb.rs` | adb 서버와 통신: 기기 추적, 앱 목록, 파일 복사 |
+| `src/app.rs` | 화면과 화면 테스트 |
+| `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
+| `src/sign.rs` | APK 서명(v2) |
+| `src/settings.rs` | 열 너비 저장 |
+| `src/theme.rs` | rhex에서 가져온 테마 |
+
+## 포함된 프로그램
+
+[APKEditor](https://github.com/REAndroid/APKEditor) 1.4.9 (Apache License 2.0)가 실행 파일에 들어 있습니다. 배포할 때는 [라이선스](assets/APKEditor-LICENSE.txt)를 함께 넣어 주세요.
+
+배포판의 `jre` 폴더는 OpenJDK(GPLv2 + Classpath Exception)에서 필요한 모듈만 뽑은 것이며, 라이선스는 `jre\legal`에 있습니다.
+
+`platform-tools` 폴더의 adb는 Android 오픈소스 프로젝트의 프로그램(Apache License 2.0)이며, 고지 사항은 그 안의 `NOTICE.txt`에 있습니다.

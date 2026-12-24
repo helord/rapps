@@ -66,14 +66,19 @@ fn icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    settings::take_over();
     let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([420.0, 300.0]).with_icon(Arc::new(icon()));
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    let r = eframe::run_native(
         "rapps",
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             Ok(Box::new(app::Rapps::new(&cc.egui_ctx)))
         }),
-    )
+    );
+    adb::stop_server();
+    // Only when empty: another window may be using it
+    let _ = std::fs::remove_dir(settings::home().join("temp"));
+    r
 }

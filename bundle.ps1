@@ -17,7 +17,9 @@ $dirs += "$env:LOCALAPPDATA\Android\Sdk\platform-tools"
 $adb = $dirs | Where-Object { (Test-Path "$_\adb.exe") -and (Test-Path "$_\NOTICE.txt") } | Select-Object -First 1
 if (-not $adb) { throw 'Android platform-tools not found' }
 
-$out = Join-Path $PSScriptRoot 'dist\rapps'
+# Made apart from dist: dist\rapps may hold the user's own data, work and signing key, which must
+# neither be deleted nor end up in the zip
+$out = Join-Path $PSScriptRoot 'target\package\rapps'
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 
@@ -33,5 +35,14 @@ Copy-Item assets\APKEditor-LICENSE.txt "$out\assets"
 
 $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
 $zip = Join-Path $PSScriptRoot "dist\rapps-$version-windows-x64.zip"
+New-Item -ItemType Directory -Force dist | Out-Null
 Compress-Archive -Path $out -DestinationPath $zip -Force
+
+$dist = Join-Path $PSScriptRoot 'dist\rapps'
+New-Item -ItemType Directory -Force $dist | Out-Null
+# rapps.exe first: when it is running this stops before anything else is replaced
+foreach ($f in 'rapps.exe', 'README.md', 'assets', 'jre', 'platform-tools') {
+    if (Test-Path "$dist\$f") { Remove-Item -Recurse -Force "$dist\$f" }
+    Copy-Item -Recurse "$out\$f" "$dist\$f"
+}
 Write-Output "Done: $zip"

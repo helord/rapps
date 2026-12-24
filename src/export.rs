@@ -87,7 +87,9 @@ pub fn new_folder(dir: &Path, name: &str) -> io::Result<Folder> {
 
 pub fn work_folder() -> io::Result<Folder> {
     static N: AtomicU32 = AtomicU32::new(0);
-    new_folder(&std::env::temp_dir(), &format!("rapps-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    let root = crate::settings::home().join("temp");
+    std::fs::create_dir_all(&root)?;
+    new_folder(&root, &format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
 pub fn check(cancel: &AtomicBool) -> io::Result<()> {
@@ -180,13 +182,13 @@ fn put(from: &Path, dest: &Path) -> io::Result<()> {
     r
 }
 
-/// Runs APKEditor in the folder `dir`. Names in `args` are relative to it, so its path may contain
+/// Runs APKEditor in the folder `dir`. Without perf data, which Java would leave in %TEMP%. Names in `args` are relative to it, so its path may contain
 /// any characters. `fail` starts the message when it does not succeed.
 pub fn apkeditor(java: &Path, dir: &Path, args: &[&str], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
     let (jar, log) = (dir.join("apkeditor.jar"), dir.join("log.txt"));
     let run = || {
         std::fs::write(&jar, APKEDITOR)?;
-        run_logged(Command::new(java).args(["-jar", "apkeditor.jar"]).args(args).current_dir(dir), &log, cancel)
+        run_logged(Command::new(java).args(["-XX:-UsePerfData", "-jar", "apkeditor.jar"]).args(args).current_dir(dir), &log, cancel)
     };
     let r = run();
     let _ = std::fs::remove_file(&jar);

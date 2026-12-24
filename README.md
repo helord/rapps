@@ -4,7 +4,7 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 
 - 폰 연결·해제·USB 디버깅 허용을 실시간으로 표시
 - 전체 / 설치한 앱 / 시스템 필터, 패키지 이름 검색
-- 열 제목의 경계선을 끌어 너비 조절, 경계선을 더블클릭하면 내용에 맞춤. 너비는 `%APPDATA%\rapps\columns.txt`에 저장되고, 열 제목을 오른쪽 클릭하면 자동 너비로 되돌릴 수 있음
+- 열 제목의 경계선을 끌어 너비 조절, 경계선을 더블클릭하면 내용에 맞춤. 너비는 저장되며, 열 제목을 오른쪽 클릭하면 자동 너비로 되돌릴 수 있음
 - 긴 내용은 가로 스크롤(아래 스크롤바 또는 Shift+휠). 패키지 열은 왼쪽에 고정
 - 자동 너비는 지금 보이는 앱에 맞춤
 - 오른쪽 클릭 메뉴로 패키지 이름과 APK 위치 복사
@@ -23,7 +23,7 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
 
 ## 준비
 
-- adb: 배포판에는 `platform-tools` 폴더로 들어 있습니다. PATH, Android SDK, 프로그램 옆 순으로 찾으므로 PC에 이미 adb가 있으면 그것을 씁니다.
+- adb: 배포판에는 `platform-tools` 폴더로 들어 있습니다. PATH, Android SDK, 프로그램 옆 순으로 찾으므로 PC에 이미 adb가 있으면 그것을 씁니다. rapps가 켠 adb와 프로그램 폴더 안의 adb는 rapps를 닫을 때 함께 끕니다. 무선(`adb connect`)으로 연결한 기기는 그때 연결이 끊깁니다.
 - Java: 단일 APK 추출, 디컴파일, 컴파일에 필요하며 배포판에는 `jre` 폴더로 들어 있습니다. 프로그램 옆 `jre` 폴더, `JAVA_HOME`, PATH, Android Studio 순으로 찾습니다.
 - jadx: 디컴파일한 코드를 볼 때만 필요하며 배포판에 들어 있지 않습니다. 프로그램 옆 `jadx` 폴더, PATH, winget 설치 폴더에서 `jadx-gui`를 찾고, 없으면 설정(톱니바퀴)에서 파일을 지정합니다.
 - 폰: 개발자 옵션 → USB 디버깅 켜기
@@ -44,11 +44,23 @@ powershell -ExecutionPolicy Bypass -File bundle.ps1
 
 목록은 폰의 현재 사용자 기준이며 보안 폴더와 업무 프로필의 앱은 나오지 않습니다.
 
-합친 APK는 처음 추출할 때 만들어 `%APPDATA%\rapps`에 보관하는 키로 서명합니다(APK Signature Scheme v2, Android 7 이상).
+합친 APK는 처음 추출할 때 만들어 `data` 폴더에 보관하는 키로 서명합니다(APK Signature Scheme v2, Android 7 이상).
+
+## 저장 위치와 삭제
+
+rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를 닫고 폴더를 지우면 전부 없어집니다.** 수정한 앱과 서명 키도 함께 지워지므로 필요하면 먼저 복사해 두세요.
+
+- `data`: 설정, 서명 키, rapps에서 연 jadx의 캐시
+- `work`: 디컴파일한 앱
+- `temp`: 작업 중에만 쓰는 임시 파일
+
+추출할 때 직접 고른 저장 위치와 설정에서 바꾼 작업 폴더 위치는 그대로 남습니다. adb가 폰 인증에 쓰는 `%USERPROFILE%\.android`와 jadx 자체 설정은 다른 프로그램과 함께 쓰는 것이라 rapps가 지우지 않습니다.
+
+새 버전으로 바꿀 때는 기존 폴더를 지우지 말고 새 zip의 내용을 **그 위에 덮어쓰면** 작업물과 서명 키가 유지됩니다. 이전 버전이 다른 곳에 저장한 설정, 서명 키, 작업 폴더는 처음 실행할 때 옮겨 옵니다.
 
 ## 작업 폴더
 
-디컴파일하면 `%USERPROFILE%\rapps\패키지-버전` 폴더가 생깁니다. 위치는 설정(톱니바퀴)에서 바꿀 수 있습니다. 다시 디컴파일해도 기존 폴더는 덮어쓰지 않습니다.
+디컴파일하면 rapps 폴더 안에 `work\패키지-버전` 폴더가 생깁니다. 위치는 설정(톱니바퀴)에서 바꿀 수 있습니다. 다시 디컴파일해도 기존 폴더는 덮어쓰지 않습니다.
 
 - `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
 - `original`: 폰에 있던 APK 원본
@@ -63,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File bundle.ps1
 2. 이 저장소를 받아 `cargo run`으로 실행, `cargo test`로 테스트. APKEditor는 `assets`에 들어 있어 따로 받지 않아도 됩니다.
 3. `target`과 `dist`는 저장소에 없습니다. 각각 `cargo build --release`와 `bundle.ps1`로 다시 만듭니다.
 
-저장소에 없는 개인 파일은 `%APPDATA%\rapps`에 있습니다. 없어도 새로 만들어집니다.
+저장소에 없는 개인 파일은 실행 파일 옆 `data` 폴더에 있습니다. 없어도 새로 만들어집니다. `cargo run`으로 실행하면 `target` 안에 생기므로 `cargo clean`으로 함께 지워집니다.
 
 - `columns.txt`: 열 너비
 - `jadx.txt`: 설정에서 지정한 jadx-gui 위치

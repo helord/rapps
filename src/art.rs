@@ -189,8 +189,13 @@ impl Apk {
                 Some(Paint::Solid(if name.len() <= 7 { c | 0xFF00_0000 } else { c }))
             }
             (part, Value::Text(name)) => {
-                let n = res::xml(&self.file(part, &name).ok()?)?;
+                let mut n = res::xml(&self.file(part, &name).ok()?)?;
                 if n.name == "gradient" {
+                    // Its colours may be references
+                    n.resolve(|v| match v {
+                        Value::Ref(_) => self.follow(v, false).map(|f| f.1),
+                        _ => None,
+                    });
                     return Some(Paint::Gradient(n));
                 }
                 // A choice by state: the last one is for all others
@@ -637,15 +642,49 @@ fn kept(file: &Path) -> Option<(Option<String>, Option<Vec<u8>>)> {
     Some((Some(label).filter(|l| !l.is_empty()), icon))
 }
 
+struct Wanted {
+    key: u64,
+    serial: String,
+    app: App,
+    /// The latest frame that showed the app; 0 = none yet
+    seen: u64,
+}
+
 #[derive(Default)]
 struct Queue {
-    /// The last one is next
-    wanted: Vec<(u64, String, App)>,
+    /// Of those seen in the same frame, the last one is next
+    wanted: Vec<Wanted>,
     /// `None` = on its way, or it could not be read
     done: HashMap<u64, Option<Arc<Art>>>,
     /// Something else needs the phone
     paused: bool,
     closed: bool,
+}
+
+impl Queue {
+    /// The next one to read: what is on the screen goes before all others.
+    fn next(&mut self) -> Option<Wanted> {
+        let i = self.wanted.iter().enumerate().max_by_key(|(_, w)| w.seen)?.0;
+        Some(self.wanted.remove(i))
+    }
+
+    /// What is known of an app shown in `frame`; asks for it if that is nothing.
+    fn get(&mut self, key: u64, serial: &str, app: &App, frame: u64) -> Option<Arc<Art>> {
+        match self.done.get(&key) {
+            Some(Some(d)) => return Some(d.clone()),
+            Some(None) => {
+                if let Some(w) = self.wanted.iter_mut().find(|w| w.key == key) {
+                    w.seen = frame;
+                }
+            }
+            None => {
+                self.done.insert(key, None);
+                // Before those already there: rows are drawn from the top, and read in that order
+                self.wanted.insert(0, Wanted { key, serial: serial.to_string(), app: app.clone(), seen: frame });
+            }
+        }
+        None
+    }
 }
 
 struct Shared {
@@ -659,7 +698,7 @@ impl Shared {
     }
 }
 
-/// Reads names and icons away from the window, those asked for last first.
+/// Reads names and icons away from the window, those on the screen first.
 pub struct Gallery {
     shared: Arc<Shared>,
 }
@@ -669,7 +708,7 @@ fn key(serial: &str, a: &App) -> u64 {
     // Not random: it is also the name of the file
     let mut h = std::hash::DefaultHasher::new();
     // The number goes up when more is read than before, so that nobody keeps the old ones
-    (2, serial, &a.package, &a.path, &a.version_code).hash(&mut h);
+    (3, serial, &a.package, &a.path, &a.version_code).hash(&mut h);
     h.finish()
 }
 
@@ -680,11 +719,11 @@ impl Gallery {
         std::thread::spawn(move || {
             loop {
                 let mut q = s.lock();
-                let (key, serial, app) = loop {
+                let Wanted { key, serial, app, .. } = loop {
                     if q.closed {
                         return;
                     }
-                    match if q.paused { None } else { q.wanted.pop() } {
+                    match if q.paused { None } else { q.next() } {
                         Some(w) => break w,
                         None => q = s.wake.wait(q).unwrap_or_else(PoisonError::into_inner),
                     }
@@ -708,17 +747,13 @@ impl Gallery {
         Gallery { shared }
     }
 
-    /// The app's name and icon, once they are there.
-    pub fn get(&self, serial: &str, a: &App) -> Option<Arc<Art>> {
-        let key = key(serial, a);
-        let mut q = self.shared.lock();
-        if let Some(d) = q.done.get(&key) {
-            return d.clone();
+    /// The name and icon of an app shown in `frame`, once they are there.
+    pub fn get(&self, serial: &str, a: &App, frame: u64) -> Option<Arc<Art>> {
+        let found = self.shared.lock().get(key(serial, a), serial, a, frame);
+        if found.is_none() {
+            self.shared.wake.notify_one();
         }
-        q.done.insert(key, None);
-        q.wanted.push((key, serial.to_string(), a.clone()));
-        self.shared.wake.notify_one();
-        None
+        found
     }
 
     /// The app's name if it is known already.
@@ -735,7 +770,7 @@ impl Gallery {
             let key = key(serial, a);
             if !q.done.contains_key(&key) {
                 q.done.insert(key, None);
-                q.wanted.push((key, serial.to_string(), a.clone()));
+                q.wanted.push(Wanted { key, serial: serial.to_string(), app: a.clone(), seen: 0 });
             }
         }
         self.shared.wake.notify_one();
@@ -788,6 +823,40 @@ mod tests {
         assert_eq!(kept(&file).unwrap(), (None, None));
         std::fs::write(&file, b"x\nnot a picture").unwrap();
         assert!(kept(&file).is_none());
+    }
+
+    #[test]
+    fn gradients_may_refer_to_their_colours() {
+        let part = Part::new(Box::new(io::Cursor::new(include_bytes!("../testdata/gradient.apk")))).unwrap();
+        let p = Apk { parts: vec![part] }.look().unwrap().1.unwrap().take();
+        // Written as a list on the left, as start and end on the right
+        let (red, blue) = (|c: [u8; 3]| c[0] > 190 && c[2] < 70, |c: [u8; 3]| c[2] > 190 && c[0] < 70);
+        assert!(red(at(&p, 80, 50)) && blue(at(&p, 80, 206)), "{:?} {:?}", at(&p, 80, 50), at(&p, 80, 206));
+        assert!(blue(at(&p, 176, 50)) && red(at(&p, 176, 206)), "{:?} {:?}", at(&p, 176, 50), at(&p, 176, 206));
+        assert_eq!(at(&p, 128, 128), [255; 3]);
+    }
+
+    #[test]
+    fn what_is_on_the_screen_is_read_first() {
+        let app = |i: u64| App { package: format!("app{i}"), system: false, disabled: false, version_code: None, installer: None, path: String::new() };
+        let mut q = Queue::default();
+        // A list of 1 to 6, as `expect` leaves it
+        for i in (1..=6).rev() {
+            q.done.insert(i, None);
+            q.wanted.push(Wanted { key: i, serial: String::new(), app: app(i), seen: 0 });
+        }
+        assert_eq!(q.next().unwrap().key, 1, "nothing shown yet: from the top");
+        // Scrolled to 4 and 5, with 9 between them that nobody asked for before
+        for i in [4, 9, 5] {
+            assert!(q.get(i, "", &app(i), 7).is_none());
+        }
+        assert_eq!(q.next().unwrap().key, 4);
+        // Then 6 was opened
+        q.get(6, "", &app(6), 8);
+        let rest: Vec<u64> = std::iter::from_fn(|| q.next()).map(|w| w.key).collect();
+        assert_eq!(rest, [6, 5, 9, 2, 3]);
+        q.done.insert(6, Some(Arc::new(blank())));
+        assert!(q.get(6, "", &app(6), 9).is_some() && q.wanted.is_empty(), "read once");
     }
 
     #[test]

@@ -203,6 +203,15 @@ impl Node {
         self.get(name)?.number()
     }
 
+    /// Puts what `new` finds in place of the values of this element and those directly in it.
+    pub fn resolve(&mut self, new: impl Fn(&Value) -> Option<Value>) {
+        for a in self.attrs.iter_mut().chain(self.children.iter_mut().flat_map(|c| &mut c.attrs)) {
+            if let Some(v) = new(&a.2) {
+                a.2 = v;
+            }
+        }
+    }
+
     pub fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }

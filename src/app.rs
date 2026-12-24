@@ -630,7 +630,7 @@ impl Rapps {
 
     /// The app's name and icon, once they have been read.
     fn art(&self, a: &App) -> Option<Arc<Art>> {
-        self.gallery.as_ref()?.get(self.selected.as_deref()?, a)
+        self.gallery.as_ref()?.get(self.selected.as_deref()?, a, self.ctx.cumulative_frame_nr())
     }
 
     fn work_toolbar(&mut self, ui: &mut Ui) {

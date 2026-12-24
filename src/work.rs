@@ -1,11 +1,10 @@
 //! What the workspace of one app can do: decompile, install, remove, and open a console in the
 //! app's folders on the phone. Names and paths come from the phone and end up in shell commands,
-//! so they are checked first and never pass through cmd or PowerShell.
+//! so they are checked first and never pass through cmd or PowerShell (quoted on a Mac).
 
 use crate::adb::{self, App};
-use crate::export;
+use crate::{export, os, settings};
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -39,7 +38,7 @@ fn valid_path(p: &str) -> bool {
     p.starts_with('/') && p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=~@".contains(c))
 }
 
-fn bad_name() -> io::Error {
+pub fn bad_name() -> io::Error {
     io::Error::other("폰이 알려 준 이름이나 경로에 허용하지 않는 문자가 있어 실행하지 않았습니다.")
 }
 
@@ -94,55 +93,24 @@ pub fn app_command(path: &str) -> io::Result<String> {
     if valid_path(dir) { Ok(format!("cd {dir}; exec sh")) } else { Err(bad_name()) }
 }
 
-/// Command line that runs `remote` on the phone, with a terminal.
-fn console_line(adb: &Path, serial: &str, remote: &str) -> io::Result<String> {
-    let adb = adb.display().to_string();
-    if [adb.as_str(), serial, remote].iter().any(|s| s.contains(['"', '\0', '\r', '\n']) || s.ends_with('\\')) {
-        return Err(bad_name());
-    }
-    Ok(format!("\"{adb}\" -s \"{serial}\" shell -t \"{remote}\""))
-}
-
-/// Opens a console window running `remote` on the phone. adb runs in it directly, without cmd or
-/// PowerShell in between.
+/// Opens a console window running `remote` on the phone.
 pub fn open_console(serial: &str, title: &str, remote: &str) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
-    let adb = adb::find_adb().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "adb.exe를 찾지 못했습니다."))?;
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let mut line = wide(&console_line(&adb, serial, remote)?);
-    let mut title = wide(title);
-    // std's Command would hand over our own console, if we have one, instead of the new one
-    let info = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpTitle: title.as_mut_ptr(), ..Default::default() };
-    let mut p = PROCESS_INFORMATION::default();
-    // SAFETY: every pointer is null or to a zero-ended buffer or struct that outlives the call
-    unsafe {
-        if CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE, std::ptr::null(), std::ptr::null(), &info, &mut p) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        CloseHandle(p.hThread);
-        CloseHandle(p.hProcess);
-    }
-    Ok(())
+    os::open_console(&adb::need_adb()?, serial, title, remote)
 }
 
 /// The jadx-gui the user chose while it is there, else one next to this program, on PATH, or
-/// installed with winget.
+/// where package managers install it.
 pub fn find_jadx(chosen: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = chosen.filter(|p| p.is_file()) {
         return Some(p.to_path_buf());
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        dirs.extend([d.join("jadx"), d.join(r"jadx\bin"), d]);
-    }
+    let d = settings::program();
+    dirs.extend([d.join("jadx"), d.join("jadx").join("bin"), d]);
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
-    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
-        let all = std::fs::read_dir(PathBuf::from(d).join(r"Microsoft\WinGet\Packages"));
-        dirs.extend(all.into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("Skylot.jadx")).map(|e| e.path()));
-    }
+    dirs.extend(os::jadx_dirs());
     dirs.iter().filter(|d| d.is_absolute()).find_map(|d| {
         // The file name has the version in it
         std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| is_jadx(p) && p.is_file())
@@ -150,8 +118,7 @@ pub fn find_jadx(chosen: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub fn is_jadx(p: &Path) -> bool {
-    let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    n.starts_with("jadx-gui") && (n.ends_with(".exe") || n.ends_with(".bat"))
+    os::is_jadx(&p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default())
 }
 
 pub fn open_jadx(jadx: &Path, apk: &Path) -> io::Result<()> {
@@ -159,9 +126,12 @@ pub fn open_jadx(jadx: &Path, apk: &Path) -> io::Result<()> {
     // Only a .bat would show a console.
     let dir = jadx.parent().unwrap_or(jadx);
     // What it leaves goes into our folder, to be deleted with it
-    let cache = crate::settings::dir().join("jadx-cache");
+    let cache = settings::dir().join("jadx-cache");
     std::fs::create_dir_all(&cache)?;
-    Command::new(jadx).arg(apk).current_dir(dir).env("JADX_CACHE_DIR", &cache).env("TMP", &cache).env("TEMP", &cache).creation_flags(export::CREATE_NO_WINDOW).spawn()?;
+    let mut c = Command::new(jadx);
+    os::set_temp(&mut c, &cache);
+    os::jadx_java(&mut c);
+    os::no_window(&mut c).arg(apk).current_dir(dir).env("JADX_CACHE_DIR", &cache).spawn()?;
     Ok(())
 }
 
@@ -174,7 +144,7 @@ pub fn other_signature(error: &str) -> bool {
 pub fn install(serial: &str, files: &[PathBuf], cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<String> {
     // Also makes sure the adb server runs, so the adb below does not have to start it
     let user = adb::current_user(serial)?;
-    let adb = adb::find_adb().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "adb.exe를 찾지 못했습니다."))?;
+    let adb = adb::need_adb()?;
     let work = export::work_folder()?;
     step(format!("APK {}개 설치 중", files.len()));
     let mut c = Command::new(adb);
@@ -238,8 +208,6 @@ mod tests {
             assert!(data_command(&Access { user: 0, how: Some(How::Su) }, bad).is_err(), "{bad}");
             assert!(app_command(&format!("/data/{bad};/base.apk")).is_err(), "{bad}");
         }
-        assert!(console_line(Path::new("adb.exe"), "a\" & calc \"", "sh").is_err());
-        assert_eq!(console_line(Path::new(r"C:\a b\adb.exe"), "S", "cd /; exec sh").unwrap(), r#""C:\a b\adb.exe" -s "S" shell -t "cd /; exec sh""#);
     }
 
     #[test]
@@ -247,12 +215,6 @@ mod tests {
         let t = explain("adb: failed to install x.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures]");
         assert!(t.contains("서명이 다릅니다") && t.contains("signatures"));
         assert_eq!(explain("odd\n"), "odd");
-    }
-
-    #[test]
-    fn jadx_names() {
-        assert!(is_jadx(Path::new("jadx-gui-1.5.5.exe")) && is_jadx(Path::new("jadx-gui.bat")));
-        assert!(!is_jadx(Path::new("jadx.bat")) && !is_jadx(Path::new("jadx-gui")));
     }
 
     /// Installs, copies, merges and REMOVES an app on a real phone: RAPPS_SERIAL, RAPPS_PACKAGE,

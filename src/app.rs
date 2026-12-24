@@ -3,6 +3,8 @@
 
 use crate::adb::{self, App, Device, State};
 use crate::export::{self, Kind, Request};
+use crate::icons;
+use crate::os;
 use crate::project::{self, Project};
 use crate::settings;
 use crate::theme;
@@ -370,7 +372,7 @@ impl Rapps {
                     if work::is_jadx(&p) {
                         self.set_place(Pick::Jadx, Some(p));
                     } else if let Some(s) = &mut self.setup {
-                        s.error = "jadx-gui가 아닙니다. 이름이 jadx-gui로 시작하는 .exe나 .bat 파일을 고르세요.".to_string();
+                        s.error = format!("jadx-gui가 아닙니다. {} 파일을 고르세요.", os::JADX_FILE);
                     }
                 }
                 Msg::Apps(id, r) => {
@@ -517,7 +519,7 @@ impl Rapps {
     fn need_jadx(&mut self) -> Option<PathBuf> {
         let jadx = work::find_jadx(self.jadx.as_deref());
         if jadx.is_none() {
-            self.open_setup("디컴파일한 코드를 보려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.");
+            self.open_setup(os::NO_JADX);
         }
         jadx
     }
@@ -563,7 +565,7 @@ impl Rapps {
             }
             Act::OpenFolder => {
                 if let Some(p) = w.projects.get(w.current) {
-                    show_in_explorer(&p.dir);
+                    show_folder(&p.dir);
                 }
                 return;
             }
@@ -596,7 +598,7 @@ impl Rapps {
         let mut back = self.result.is_none() && self.setup.is_none() && self.work.as_ref().is_some_and(|w| w.ask.is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            back |= ui.add(theme::icon_button("\u{E72B}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
+            back |= ui.add(theme::icon_button(icons::BACK, 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("목록으로 (Esc)").clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.setup_button(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -633,25 +635,25 @@ impl Rapps {
             (
                 "분석",
                 vec![
-                    (Act::Decompile, "\u{E943}", "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
-                    (Act::DecompileCode, "\u{E8A5}", "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
-                    (Act::OpenFolder, "\u{E838}", "작업 폴더 열기", first("선택한 폴더를 엽니다."), p.is_some()),
+                    (Act::Decompile, icons::CODE, "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
+                    (Act::DecompileCode, icons::FILE, "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
+                    (Act::OpenFolder, icons::FOLDER, "작업 폴더 열기", first("선택한 폴더를 엽니다."), p.is_some()),
                 ],
             ),
             (
                 "수정과 설치",
                 vec![
-                    (Act::Build, "\u{E90F}", "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
-                    (Act::BuildInstall, "\u{E8EA}", "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
-                    (Act::Install, "\u{E896}", "APK 설치", "앱 데이터는 유지됩니다.", ready && free),
+                    (Act::Build, icons::BUILD, "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
+                    (Act::BuildInstall, icons::PHONE, "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
+                    (Act::Install, icons::DOWNLOAD, "APK 설치", "앱 데이터는 유지됩니다.", ready && free),
                 ],
             ),
             (
                 "추출과 콘솔",
                 vec![
-                    (Act::Export(Kind::Original), "\u{EDE1}", "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
-                    (Act::DataConsole, "\u{E756}", "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
-                    (Act::AppConsole, "\u{E756}", "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
+                    (Act::Export(Kind::Original), icons::EXPORT, "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
+                    (Act::DataConsole, icons::CONSOLE, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
+                    (Act::AppConsole, icons::CONSOLE, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
                 ],
             ),
         ];
@@ -689,8 +691,8 @@ impl Rapps {
                                     ui.set_width(r.rect.width() - ui.spacing().menu_margin.sum().x - 2.0);
                                     ui.spacing_mut().item_spacing.y = 5.0;
                                     for (kind, icon, text, tip) in [
-                                        (Kind::Original, "\u{E8C8}", "원본 추출", "그대로 저장합니다. 서명이 유지됩니다."),
-                                        (Kind::Single, "\u{E7B8}", "단일 APK 추출", "하나로 합칩니다. 서명이 바뀝니다."),
+                                        (Kind::Original, icons::COPY, "원본 추출", "그대로 저장합니다. 서명이 유지됩니다."),
+                                        (Kind::Single, icons::PACKAGE, "단일 APK 추출", "하나로 합칩니다. 서명이 바뀝니다."),
                                     ] {
                                         if theme::tile(ui, icon, text, tip, false).clicked() {
                                             act = Some(Act::Export(kind));
@@ -742,7 +744,7 @@ impl Rapps {
             w.current = i;
         }
         if let Some(dir) = open {
-            show_in_explorer(&dir);
+            show_folder(&dir);
         }
         if let Some(what) = act {
             self.act(what);
@@ -750,7 +752,7 @@ impl Rapps {
     }
 
     fn setup_button(&mut self, ui: &mut Ui) {
-        if ui.add(theme::icon_button("\u{E713}", 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("설정").clicked() {
+        if ui.add(theme::icon_button(icons::SETTINGS, 16.0).min_size(vec2(32.0, 28.0))).on_hover_text("설정").clicked() {
             self.open_setup("");
         }
     }
@@ -772,9 +774,19 @@ impl Rapps {
             ui.label(RichText::new("jadx-gui 위치").strong());
             let text = match &s.jadx {
                 Some(p) => p.display().to_string(),
-                None => "찾지 못했습니다. jadx-gui로 시작하는 .exe나 .bat 파일을 지정해 주세요.".to_string(),
+                None => format!("찾지 못했습니다. {} 파일을 지정해 주세요.", os::JADX_FILE),
             };
             ui.add(egui::Label::new(RichText::new(text).color(if s.jadx.is_some() { t.text_weak } else { t.warn })).wrap());
+            if let (None, Some(command)) = (&s.jadx, os::JADX_INSTALL) {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("설치 명령:");
+                    ui.label(RichText::new(command).monospace());
+                    if ui.button("복사").clicked() {
+                        self.ctx.copy_text(command.to_string());
+                    }
+                });
+            }
             if self.jadx.is_some() && self.jadx != s.jadx {
                 ui.add(egui::Label::new(RichText::new("지정한 파일이 없어져서 자동으로 찾았습니다.").color(t.warn)).wrap());
             }
@@ -799,7 +811,7 @@ impl Rapps {
                     reset = Some(Pick::Projects);
                 }
                 if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
-                    show_in_explorer(&root);
+                    show_folder(&root);
                 }
             });
             ui.add_space(14.0);
@@ -903,7 +915,7 @@ impl Rapps {
             ui.horizontal(|ui| {
                 if let Ok(d) = r {
                     if ui.button("폴더 열기").clicked() {
-                        show_in_explorer(&d.path);
+                        show_folder(&d.path);
                         close = true;
                     }
                 }
@@ -931,7 +943,7 @@ impl Rapps {
     }
 
     fn search_box(&mut self, ui: &mut Ui, width: f32) {
-        let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("패키지 이름 검색 (Ctrl+F)").desired_width(width).margin(Margin::symmetric(6, 4)));
+        let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(os::SEARCH_HINT).desired_width(width).margin(Margin::symmetric(6, 4)));
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             r.request_focus();
         }
@@ -942,12 +954,12 @@ impl Rapps {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let can = self.ready() && !self.loading;
-            let refresh = ui.add_enabled(can, big("\u{E72C}")).on_hover_text("새로 고침 (F5)");
-            if refresh.clicked() || (can && ui.input(|i| i.key_pressed(egui::Key::F5))) {
+            let refresh = ui.add_enabled(can, big(icons::REFRESH)).on_hover_text(os::REFRESH_HINT);
+            if refresh.clicked() || (can && ui.input(|i| os::refresh_pressed(i))) {
                 self.load();
             }
-            if ui.add_enabled(!shown.is_empty(), big("\u{E8C8}")).on_hover_text("보이는 목록을 모두 복사").clicked() {
-                let text = shown.iter().map(|&i| self.apps[i].package.as_str()).collect::<Vec<_>>().join("\r\n");
+            if ui.add_enabled(!shown.is_empty(), big(icons::COPY)).on_hover_text("보이는 목록을 모두 복사").clicked() {
+                let text = shown.iter().map(|&i| self.apps[i].package.as_str()).collect::<Vec<_>>().join(os::NEW_LINE);
                 self.copy(text, format!("{}개 복사함", shown.len()));
             }
             ui.add_space(6.0);
@@ -955,7 +967,7 @@ impl Rapps {
             let labels = [format!("전체 {}", self.apps.len()), format!("설치한 앱 {}", self.apps.len() - sys), format!("시스템 {sys}")];
             theme::segmented(ui, &mut self.filter, &[(Filter::All, &labels[0]), (Filter::User, &labels[1]), (Filter::System, &labels[2])]);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (icon, tip) = if self.dark { ("\u{E706}", "밝은 테마") } else { ("\u{E708}", "어두운 테마") };
+                let (icon, tip) = if self.dark { (icons::SUN, "밝은 테마") } else { (icons::MOON, "어두운 테마") };
                 if ui.add(big(icon)).on_hover_text(tip).clicked() {
                     self.dark = !self.dark;
                     theme::apply(&self.ctx, self.dark);
@@ -1027,7 +1039,7 @@ impl Rapps {
             State::Other(o) => return s("이 상태에서는 앱 목록을 볼 수 없습니다", &format!("기기 상태: {o}"), false),
         }
         if let Some(e) = &self.apps_error {
-            return s("앱 목록을 가져오지 못했습니다", &format!("{e}\nF5를 눌러 다시 시도하세요."), false);
+            return s("앱 목록을 가져오지 못했습니다", &format!("{e}\n{}를 눌러 다시 시도하세요.", os::REFRESH_KEY), false);
         }
         if self.apps.is_empty() && self.loading {
             return s("앱 목록을 불러오는 중", "", true);
@@ -1334,8 +1346,22 @@ impl eframe::App for Rapps {
         self.tick();
     }
 
+    /// Quitting a Mac app (Cmd+Q, the Dock, logging out) ends it here: no close request comes
+    /// before, and `main` does not go on.
+    fn on_exit(&mut self) {
+        if let Some(j) = self.job.as_ref().filter(|_| self.closing.is_none()) {
+            j.cancel.store(true, Ordering::Relaxed);
+            let start = Instant::now();
+            while self.job.is_some() && start.elapsed() < CLOSE_WAIT {
+                self.poll();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        crate::clean_up();
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        theme::sync_titlebar(&self.ctx, self.dark);
+        os::sync_titlebar(&self.ctx, self.dark);
         self.draw(ui);
         if let Some(r) = self.wanted.take() {
             self.export(r, rfd::FileDialog::new().set_parent(frame));
@@ -1346,7 +1372,7 @@ impl eframe::App for Rapps {
         if let Some(what) = self.pick.take() {
             let dialog = rfd::FileDialog::new().set_parent(frame);
             let (dialog, start) = match what {
-                Pick::Jadx => (dialog.set_title("jadx-gui 파일 선택").add_filter("jadx-gui", &["exe", "bat"]), self.setup.as_ref().and_then(|s| s.jadx.as_ref()).and_then(|p| p.parent()).map(|p| p.to_path_buf())),
+                Pick::Jadx => (os::jadx_filter(dialog.set_title("jadx-gui 파일 선택")), self.setup.as_ref().and_then(|s| s.jadx.as_ref()).and_then(|p| p.parent()).map(|p| p.to_path_buf())),
                 Pick::Projects => (dialog.set_title("작업 폴더를 만들 위치 선택"), Some(self.root()).filter(|p| p.is_dir())),
             };
             let dialog = if let Some(d) = start { dialog.set_directory(d) } else { dialog };
@@ -1371,7 +1397,7 @@ fn folder_row(ui: &mut Ui, p: &Project, chosen: bool, t: &theme::Tokens) -> egui
     let painter = ui.painter();
     painter.rect_filled(r, 4, fill);
     if chosen {
-        painter.text(r.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, "\u{E73E}", FontId::new(12.0, egui::FontFamily::Name("icons".into())), t.accent);
+        painter.text(r.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, icons::CHECK, FontId::new(12.0, egui::FontFamily::Name("icons".into())), t.accent);
     }
     let mut right = r.right() - 10.0;
     let mut put = |text: &str, color, width: f32| {
@@ -1393,17 +1419,16 @@ fn show_project(p: &Project, jadx: Option<&std::path::Path>) -> std::io::Result<
     match jadx {
         Some(j) => work::open_jadx(j, &p.whole()?),
         None => {
-            show_in_explorer(&p.dir);
+            show_folder(&p.dir);
             Ok(())
         }
     }
 }
 
 /// Opens the folder a file is in, or the folder itself.
-fn show_in_explorer(p: &std::path::Path) {
-    let dir = if p.is_dir() { Some(p) } else { p.parent() };
-    if let Some(d) = dir {
-        let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+fn show_folder(p: &std::path::Path) {
+    if let Some(d) = if p.is_dir() { Some(p) } else { p.parent() } {
+        os::open_folder(d);
     }
 }
 
@@ -1725,10 +1750,10 @@ mod tests {
     fn choosing_jadx() {
         let dir = std::env::temp_dir().join(format!("rapps-jadx-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (file, jadx) = (dir.join("columns.txt"), dir.join("jadx-gui-1.0.0.exe"));
+        let (file, jadx) = (dir.join("columns.txt"), dir.join(if cfg!(windows) { "jadx-gui-1.0.0.exe" } else { "jadx-gui" }));
         std::fs::write(&jadx, "").unwrap();
         let mut w = Win::with_file(vec2(1100.0, 700.0), Some(file.clone()));
-        w.click("\u{E713}");
+        w.click(icons::SETTINGS);
         w.click("찾아보기...");
         assert!(w.app.pick == Some(Pick::Jadx));
         w.app.tx.send(Msg::Picked(Pick::Jadx, dir.join("jadx.bat"))).unwrap();
@@ -1740,7 +1765,7 @@ mod tests {
         assert!(s.error.is_empty() && s.jadx.as_ref() == Some(&jadx));
         let mut w = Win::with_file(vec2(1100.0, 700.0), Some(file.clone()));
         assert_eq!(w.app.jadx.as_ref(), Some(&jadx), "kept after a restart");
-        w.click("\u{E713}");
+        w.click(icons::SETTINGS);
         w.click("자동으로 찾기");
         w.key(egui::Key::Escape);
         assert!(w.app.setup.is_none() && w.app.jadx.is_none());

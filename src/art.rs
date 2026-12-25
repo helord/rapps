@@ -2,7 +2,7 @@
 //! the APK where it is, a few pieces at a time, and kept in `data/icons`.
 
 use crate::adb::{self, App};
-use crate::res::{self, Node, Table, Value};
+use crate::res::{self, File, Node, Table, Value};
 use crate::work;
 use resvg::tiny_skia::{self, Color, FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
 use resvg::usvg;
@@ -11,12 +11,14 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use zip::ZipArchive;
 
 /// Width and height of an icon.
 pub const SIZE: u32 = 256;
-/// A table larger than this would keep the phone busy for longer than an icon is worth.
+/// For a table that is compressed and has to be read as a whole; Android 11 and newer want it
+/// uncompressed.
 const MAX_TABLE: u64 = 48 << 20;
 const MAX_FILE: u64 = 16 << 20;
 
@@ -30,9 +32,6 @@ pub struct Art {
     /// For the list
     pub small: Option<egui::TextureHandle>,
 }
-
-trait File: Read + Seek + Send {}
-impl<T: Read + Seek + Send> File for T {}
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -48,19 +47,51 @@ struct Remote {
     /// How many blocks the next copy brings: more and more while reading on
     ahead: u64,
     next: u64,
+    /// Set when the phone did not answer: what was found is then not all there is
+    failed: Arc<AtomicBool>,
 }
 
 const BLOCK: u64 = 64 * 1024;
+/// Asking takes as long as copying this many blocks more
+const NEAR: u64 = 6;
+/// The most blocks one copy brings, and those kept
+const AHEAD: u64 = 16;
+const KEPT: usize = 256;
 
 impl Remote {
-    fn open(serial: &str, path: &str) -> io::Result<Self> {
+    fn open(serial: &str, path: &str, failed: &Arc<AtomicBool>) -> io::Result<Self> {
         if !work::valid_path(path) {
             return Err(work::bad_name());
         }
-        let size = adb::exec(serial, &format!("stat -c %s '{path}'"))?;
-        let size = String::from_utf8_lossy(&size).trim().parse().map_err(|_| other("폰에서 파일을 읽을 수 없습니다."))?;
-        Ok(Remote { serial: serial.to_string(), path: path.to_string(), size, at: 0, blocks: HashMap::new(), ahead: 1, next: 0 })
+        // The size, and the end with the list of what is in the APK: every reader starts there.
+        // The phone's shell cannot count beyond 2 GB, so it is not asked where that is
+        let out = adb::exec(serial, &format!("stat -c %s '{path}' && tail -c {} '{path}' 2>/dev/null", BLOCK * 4))?;
+        let line = out.iter().position(|&b| b == b'\n').unwrap_or(out.len());
+        let size = String::from_utf8_lossy(&out[..line]).trim().parse().map_err(|_| other("폰에서 파일을 읽을 수 없습니다."))?;
+        let blocks = ending(size, out.get(line + 1..).unwrap_or_default());
+        Ok(Remote { serial: serial.to_string(), path: path.to_string(), size, at: 0, blocks, ahead: 1, next: 0, failed: failed.clone() })
     }
+
+    fn copy(&mut self, n: u64) -> io::Result<()> {
+        self.ahead = if (self.next..self.next + NEAR).contains(&n) { (self.ahead * 2).min(AHEAD) } else { 1 };
+        let data = adb::exec(&self.serial, &format!("dd if='{}' bs={BLOCK} skip={n} count={} 2>/dev/null", self.path, self.ahead))?;
+        if self.blocks.len() >= KEPT {
+            self.blocks.clear();
+        }
+        self.blocks.extend((n..).zip(data.chunks(BLOCK as usize).map(<[u8]>::to_vec)));
+        self.next = n + self.ahead;
+        Ok(())
+    }
+}
+
+/// The whole blocks in `data`, the end of a file of `size` bytes; none when it is something else.
+fn ending(size: u64, data: &[u8]) -> HashMap<u64, Vec<u8>> {
+    if data.len() as u64 != size.min(BLOCK * 4) {
+        return HashMap::new();
+    }
+    let first = (size - data.len() as u64).div_ceil(BLOCK);
+    let skip = (first * BLOCK + data.len() as u64 - size) as usize;
+    (first..).zip(data[skip..].chunks(BLOCK as usize).map(<[u8]>::to_vec)).collect()
 }
 
 impl Read for Remote {
@@ -70,15 +101,13 @@ impl Read for Remote {
         }
         let n = self.at / BLOCK;
         if !self.blocks.contains_key(&n) {
-            self.ahead = if n == self.next { (self.ahead * 2).min(64) } else { 1 };
-            let data = adb::exec(&self.serial, &format!("dd if='{}' bs={BLOCK} skip={n} count={} 2>/dev/null", self.path, self.ahead))?;
-            for (i, b) in data.chunks(BLOCK as usize).enumerate() {
-                self.blocks.insert(n + i as u64, b.to_vec());
-            }
-            self.next = n + self.ahead;
+            self.copy(n).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
         }
         let from = (self.at % BLOCK) as usize;
-        let b = self.blocks.get(&n).and_then(|b| b.get(from..)).filter(|b| !b.is_empty()).ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        let b = self.blocks.get(&n).and_then(|b| b.get(from..)).filter(|b| !b.is_empty()).ok_or_else(|| {
+            self.failed.store(true, Ordering::Relaxed);
+            io::Error::from(io::ErrorKind::UnexpectedEof)
+        })?;
         let len = b.len().min(out.len());
         out[..len].copy_from_slice(&b[..len]);
         self.at += len as u64;
@@ -98,15 +127,55 @@ impl Seek for Remote {
     }
 }
 
-/// One APK of an app, with its table once that was needed.
+/// One file read by two: each has its own place in it.
+#[derive(Clone)]
+struct Both {
+    file: Arc<Mutex<Box<dyn File>>>,
+    at: u64,
+}
+
+impl Both {
+    fn file(&self) -> MutexGuard<'_, Box<dyn File>> {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Read for Both {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut f = self.file();
+        f.seek(SeekFrom::Start(self.at))?;
+        let n = f.read(out)?;
+        drop(f);
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Both {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.at = match to {
+            SeekFrom::Start(n) => n,
+            SeekFrom::End(_) => self.file().seek(to)?,
+            SeekFrom::Current(n) => self.at.checked_add_signed(n).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+        };
+        Ok(self.at)
+    }
+}
+
+/// One APK of an app.
 struct Part {
-    zip: ZipArchive<Box<dyn File>>,
+    zip: ZipArchive<Both>,
     table: Option<Table>,
 }
 
 impl Part {
     fn new(f: Box<dyn File>) -> io::Result<Self> {
-        let mut zip = ZipArchive::new(f).map_err(other)?;
+        let file = Both { file: Arc::new(Mutex::new(f)), at: 0 };
+        let mut zip = ZipArchive::new(file.clone()).map_err(other)?;
+        let plain = zip.by_name("resources.arsc").ok().filter(|f| f.compression() == zip::CompressionMethod::Stored).and_then(|f| Some((f.data_start()?, f.size())));
+        if let Some((start, size)) = plain {
+            return Ok(Part { zip, table: Some(Table::within(Box::new(file), start, size)) });
+        }
         let table = match read(&mut zip, "resources.arsc", MAX_TABLE) {
             Ok(t) => Some(Table::new(t)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -116,7 +185,7 @@ impl Part {
     }
 }
 
-fn read(zip: &mut ZipArchive<Box<dyn File>>, name: &str, max: u64) -> io::Result<Vec<u8>> {
+fn read(zip: &mut ZipArchive<impl File>, name: &str, max: u64) -> io::Result<Vec<u8>> {
     let f = match zip.by_name(name) {
         Ok(f) => f,
         Err(zip::result::ZipError::FileNotFound) => return Err(io::ErrorKind::NotFound.into()),
@@ -144,18 +213,8 @@ enum Paint {
 impl Apk {
     /// The value of a resource that suits best, and the APK it is in.
     fn best(&self, id: u32, text: bool) -> Option<(usize, Value)> {
-        let all = self.parts.iter().enumerate().flat_map(|(i, p)| p.table.iter().flat_map(move |t| t.find(id)).map(move |v| (i, v)));
-        let found = if text {
-            all.max_by_key(|(_, (c, _))| match &c.language {
-                b"ko" => 3,
-                [0, 0] => 2,
-                b"en" => 1,
-                _ => 0,
-            })
-        } else {
-            all.max_by_key(|(_, (c, _))| c.rank())
-        };
-        found.map(|(i, (_, v))| (i, v))
+        let all = self.parts.iter().enumerate().filter_map(|(i, p)| Some((i, p.table.as_ref()?.best(id, text)?)));
+        all.max_by_key(|(_, (rank, _))| *rank).map(|(i, (_, v))| (i, v))
     }
 
     fn follow(&self, v: &Value, text: bool) -> Option<(usize, Value)> {
@@ -182,31 +241,41 @@ impl Apk {
     }
 
     fn paint(&mut self, v: &Value) -> Option<Paint> {
-        match self.follow(v, false)? {
-            (_, Value::Color(c)) => Some(Paint::Solid(c)),
-            (_, Value::Text(name)) if name.starts_with('#') => {
-                let c = u32::from_str_radix(&name[1..], 16).ok()?;
-                Some(Paint::Solid(if name.len() <= 7 { c | 0xFF00_0000 } else { c }))
+        if let (part, Value::Text(name)) = self.follow(v, false)?
+            && !name.starts_with('#')
+        {
+            let mut n = res::xml(&self.file(part, &name).ok()?)?;
+            if n.name == "gradient" {
+                // Its colours may be references, also to a choice by state
+                n.resolve(|v| match v {
+                    Value::Ref(_) => match self.follow(v, false)?.1 {
+                        Value::Text(_) => self.solid(v).map(Value::Color),
+                        v => Some(v),
+                    },
+                    _ => None,
+                });
+                return Some(Paint::Gradient(n));
             }
-            (part, Value::Text(name)) => {
-                let mut n = res::xml(&self.file(part, &name).ok()?)?;
-                if n.name == "gradient" {
-                    // Its colours may be references
-                    n.resolve(|v| match v {
-                        Value::Ref(_) => self.follow(v, false).map(|f| f.1),
-                        _ => None,
-                    });
-                    return Some(Paint::Gradient(n));
+        }
+        self.solid(v).map(Paint::Solid)
+    }
+
+    /// One colour, never a gradient.
+    fn solid(&mut self, v: &Value) -> Option<u32> {
+        let mut v = v.clone();
+        for _ in 0..4 {
+            v = match self.follow(&v, false)? {
+                (_, Value::Color(c)) => return Some(c),
+                (_, Value::Text(name)) if name.starts_with('#') => {
+                    let c = u32::from_str_radix(&name[1..], 16).ok()?;
+                    return Some(if name.len() <= 7 { c | 0xFF00_0000 } else { c });
                 }
                 // A choice by state: the last one is for all others
-                let c = n.children.iter().rev().find_map(|i| i.get("color"))?.clone();
-                match self.follow(&c, false)?.1 {
-                    Value::Color(c) => Some(Paint::Solid(c)),
-                    _ => None,
-                }
-            }
-            _ => None,
+                (part, Value::Text(name)) => res::xml(&self.file(part, &name).ok()?)?.children.iter().rev().find_map(|i| i.get("color"))?.clone(),
+                _ => return None,
+            };
         }
+        None
     }
 
     /// Draws `v` over `r` (left, top, width, height). False when nothing of it could be drawn.
@@ -596,18 +665,23 @@ fn helps(file: &str) -> bool {
 
 /// Reads an app's name and icon from the phone.
 fn fetch(serial: &str, path: &str) -> io::Result<(Option<String>, Option<Vec<u8>>)> {
-    let mut parts = vec![Part::new(Box::new(Remote::open(serial, path)?))?];
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut parts = vec![Part::new(Box::new(Remote::open(serial, path, &failed)?))?];
     // One name a line: some phones put several on it otherwise.
     // The pictures may be in the APK for the phone's screen, and the name in the one for its language
     if path.ends_with("/base.apk") {
         let list = adb::exec(serial, &format!("ls -1 '{}'", work::app_dir(path)))?;
         for f in String::from_utf8_lossy(&list).lines().map(str::trim).filter(|f| helps(f)) {
-            if let Ok(p) = Remote::open(serial, &format!("{}/{f}", work::app_dir(path))).and_then(|r| Part::new(Box::new(r))) {
+            if let Ok(p) = Remote::open(serial, &format!("{}/{f}", work::app_dir(path)), &failed).and_then(|r| Part::new(Box::new(r))) {
                 parts.push(p);
             }
         }
     }
     let (label, icon) = Apk { parts }.look()?;
+    if failed.load(Ordering::Relaxed) {
+        // Not to be kept as if the app had none
+        return Err(other("폰에서 파일을 읽을 수 없습니다."));
+    }
     // One plain colour says nothing: part of it could not be drawn
     let seen = |p: &Vec<u8>| p.chunks_exact(4).any(|c| c.iter().zip(p).any(|(a, b)| a.abs_diff(*b) > 24));
     Ok((label, icon.and_then(on_tile).map(Pixmap::take).filter(seen)))
@@ -626,7 +700,8 @@ fn keep(file: &Path, label: Option<&str>, icon: Option<&[u8]>) -> io::Result<()>
         std::fs::create_dir_all(d)?;
     }
     // Never half a file under the final name
-    let new = file.with_extension("new");
+    let mut new = file.as_os_str().to_owned();
+    new.push(".new");
     std::fs::write(&new, out)?;
     std::fs::rename(new, file)
 }
@@ -698,6 +773,10 @@ impl Shared {
     }
 }
 
+/// How many apps are read at once. Most of the time goes into waiting for the phone's answers; more
+/// than these gain little (measured on a Galaxy with 164 apps).
+const READERS: usize = 8;
+
 /// Reads names and icons away from the window, those on the screen first.
 pub struct Gallery {
     shared: Arc<Shared>,
@@ -708,16 +787,16 @@ fn key(serial: &str, a: &App) -> u64 {
     // Not random: it is also the name of the file
     let mut h = std::hash::DefaultHasher::new();
     // The number goes up when more is read than before, so that nobody keeps the old ones
-    (3, serial, &a.package, &a.path, &a.version_code).hash(&mut h);
+    (4, serial, &a.package, &a.path, &a.version_code).hash(&mut h);
     h.finish()
 }
 
 impl Gallery {
     pub fn new(ctx: &egui::Context, dir: PathBuf) -> Self {
         let shared = Arc::new(Shared { queue: Mutex::default(), wake: Condvar::new() });
-        let (s, ctx) = (shared.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            loop {
+        for _ in 0..READERS {
+            let (s, ctx, dir) = (shared.clone(), ctx.clone(), dir.clone());
+            std::thread::spawn(move || loop {
                 let mut q = s.lock();
                 let Wanted { key, serial, app, .. } = loop {
                     if q.closed {
@@ -742,15 +821,17 @@ impl Gallery {
                     s.lock().done.insert(key, Some(Arc::new(art)));
                     ctx.request_repaint();
                 }
-            }
-        });
+            });
+        }
         Gallery { shared }
     }
 
     /// The name and icon of an app shown in `frame`, once they are there.
     pub fn get(&self, serial: &str, a: &App, frame: u64) -> Option<Arc<Art>> {
-        let found = self.shared.lock().get(key(serial, a), serial, a, frame);
-        if found.is_none() {
+        let mut q = self.shared.lock();
+        let before = q.wanted.len();
+        let found = q.get(key(serial, a), serial, a, frame);
+        if q.wanted.len() > before {
             self.shared.wake.notify_one();
         }
         found
@@ -773,14 +854,14 @@ impl Gallery {
                 q.wanted.push(Wanted { key, serial: serial.to_string(), app: a.clone(), seen: 0 });
             }
         }
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 
     pub fn pause(&self, on: bool) {
         let mut q = self.shared.lock();
         if q.paused != on {
             q.paused = on;
-            self.shared.wake.notify_one();
+            self.shared.wake.notify_all();
         }
     }
 }
@@ -788,13 +869,14 @@ impl Gallery {
 impl Drop for Gallery {
     fn drop(&mut self) {
         self.shared.lock().closed = true;
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn at(p: &[u8], x: u32, y: u32) -> [u8; 3] {
         let i = ((y * SIZE + x) * 4) as usize;
@@ -837,6 +919,30 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_file_is_put_in_its_place() {
+        for size in [0, 10, BLOCK, BLOCK * 4, BLOCK * 4 + 1, BLOCK * 9 - 1, BLOCK * 9, BLOCK * 9 + 7, 3_206_290_595] {
+            let from = size.saturating_sub(BLOCK * 4);
+            let byte = |i: u64| (i % 251) as u8;
+            let data: Vec<u8> = (from..size).map(byte).collect();
+            let blocks = ending(size, &data);
+            assert_eq!(blocks.len() as u64, size.div_ceil(BLOCK) - from.div_ceil(BLOCK), "{size}");
+            for (n, b) in blocks {
+                assert_eq!(b.len() as u64, BLOCK.min(size - n * BLOCK), "{size} {n}");
+                assert!(b.iter().zip(n * BLOCK..).all(|(b, i)| *b == byte(i)), "{size} {n}");
+            }
+            assert!(ending(size + 1, &data).is_empty() || size >= BLOCK * 4);
+        }
+    }
+
+    #[test]
+    fn gradients_may_refer_to_a_choice() {
+        let part = Part::new(Box::new(io::Cursor::new(include_bytes!("../testdata/state.apk")))).unwrap();
+        let p = Apk { parts: vec![part] }.look().unwrap().1.unwrap().take();
+        let (top, bottom) = (at(&p, 128, 4), at(&p, 128, 251));
+        assert!(top[0] > 190 && top[1] < 60 && top[2] < 70 && bottom[2] > 190 && bottom[0] < 70, "{top:?} {bottom:?}");
+    }
+
+    #[test]
     fn what_is_on_the_screen_is_read_first() {
         let app = |i: u64| App { package: format!("app{i}"), system: false, disabled: false, version_code: None, installer: None, path: String::new() };
         let mut q = Queue::default();
@@ -872,13 +978,13 @@ mod tests {
     #[test]
     fn damaged_files_do_no_harm() {
         let whole = include_bytes!("../testdata/icon.apk");
-        let mut zip = ZipArchive::new(Box::new(io::Cursor::new(whole)) as Box<dyn File>).unwrap();
+        let mut zip = ZipArchive::new(io::Cursor::new(whole)).unwrap();
         let table = read(&mut zip, "resources.arsc", MAX_TABLE).unwrap();
         let xml = read(&mut zip, "AndroidManifest.xml", MAX_FILE).unwrap();
         let ids = [0x7f01_0000, 0x7f02_0000, 0x7f03_0000, 0x7f04_0000, 0x7f04_ffff, 0, u32::MAX];
         let look = |t: &[u8], x: &[u8]| {
             let t = Table::new(t.to_vec());
-            ids.iter().for_each(|&i| drop(t.find(i)));
+            ids.iter().for_each(|&i| drop((t.best(i, true), t.best(i, false))));
             drop(res::xml(x));
         };
         for n in (0..table.len()).step_by(3) {
@@ -915,19 +1021,21 @@ mod tests {
         let mut all: Vec<_> = list.lines().filter_map(|l| l.trim().strip_prefix("package:")?.rsplit_once('=')).collect();
         all.sort_by_key(|a| a.1);
         all.dedup();
-        let (start, mut icons, mut names) = (std::time::Instant::now(), 0, 0);
-        for (path, package) in &all {
+        let (start, icons, names, next) = (std::time::Instant::now(), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || while let Some((path, package)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
             let t = std::time::Instant::now();
             match fetch(&serial, path) {
                 Ok((label, icon)) => {
-                    icons += icon.is_some() as u32;
-                    names += label.is_some() as u32;
+                    icons.fetch_add(icon.is_some() as usize, Ordering::Relaxed);
+                    names.fetch_add(label.is_some() as usize, Ordering::Relaxed);
                     println!("{package}\t{label:?}\t{}\t{} ms", if icon.is_some() { "icon" } else { "-" }, t.elapsed().as_millis());
                     keep(&dir.join(package), label.as_deref(), icon.as_deref()).unwrap();
                 }
                 Err(e) => println!("{package}\tFAILED {e}"),
             }
-        }
+        };
+        std::thread::scope(|s| (0..READERS).for_each(|_| drop(s.spawn(work))));
+        let (names, icons) = (names.into_inner(), icons.into_inner());
         println!("{} apps, {names} names, {icons} icons, {:?}", all.len(), start.elapsed());
     }
 }

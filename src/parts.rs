@@ -1,6 +1,11 @@
 //! Decompiling and compiling the code of an app in parts at the same time. APKEditor does one dex
-//! file after another on one processor core, which takes minutes for a large app. The result is
-//! the same as from doing it in one go.
+//! file after another on one processor core, which takes minutes for a large app.
+//!
+//! The code is the same as from doing it in one go, and so is what the app reads from its resources.
+//! Where several resources share one file, though, APKEditor puts it into the folder of whichever it
+//! happens to reach first. That follows Java's identity hashes, so it also differs between Java
+//! settings for the same APK and options. The compiled table may then point to another copy of an
+//! equal string.
 
 use crate::{export, os};
 use std::ffi::OsStr;
@@ -401,6 +406,8 @@ mod tests {
     }
 
     /// Takes minutes. RAPPS_BIG is a folder with `in.apk`, which gets the results; RAPPS_JOBS how many at once.
+    /// To compare two results: `src/smali` must be the same file by file, and so must every entry of
+    /// `out.apk` but resources.arsc. For that one compare `aapt2 dump resources out.apk`, see above.
     #[test]
     #[ignore]
     fn large_app() {

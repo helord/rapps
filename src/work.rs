@@ -34,7 +34,7 @@ fn valid_package(p: &str) -> bool {
 }
 
 /// Safe in a shell command without quotes.
-fn valid_path(p: &str) -> bool {
+pub fn valid_path(p: &str) -> bool {
     p.starts_with('/') && p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=~@".contains(c))
 }
 

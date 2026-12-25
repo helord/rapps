@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 static APKEDITOR: &[u8] = include_bytes!("../assets/APKEditor-1.4.9.jar");
+/// Classes that name the smali files faster on Windows, see assets/names
+static NAMES: &[u8] = include_bytes!("../assets/APKEditor-1.4.9-names.jar");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -183,13 +185,30 @@ fn put(from: &Path, dest: &Path) -> io::Result<()> {
 /// Runs APKEditor in the folder `dir`. Without perf data, which Java would leave in %TEMP%. Names in `args` are relative to it, so its path may contain
 /// any characters. `fail` starts the message when it does not succeed.
 pub fn apkeditor(java: &Path, dir: &Path, args: &[&str], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
-    let (jar, log) = (dir.join("apkeditor.jar"), dir.join("log.txt"));
+    run_apkeditor(java, dir, false, args, cancel, fail)
+}
+
+/// The same, with `quick` naming the smali files the faster way. That is only for Windows.
+pub fn run_apkeditor(java: &Path, dir: &Path, quick: bool, args: &[&str], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
+    let (jar, names, log) = (dir.join("apkeditor.jar"), dir.join("names.jar"), dir.join("log.txt"));
     let run = || {
         std::fs::write(&jar, APKEDITOR)?;
-        run_logged(Command::new(java).args(["-XX:-UsePerfData", "-jar", "apkeditor.jar"]).args(args).current_dir(dir), &log, cancel)
+        let mut c = Command::new(java);
+        c.arg("-XX:-UsePerfData");
+        if quick {
+            std::fs::write(&names, NAMES)?;
+            // Of two classes with the same name Java takes the first
+            c.args(["-cp", "names.jar;apkeditor.jar", "com.reandroid.apkeditor.Main"]);
+        } else {
+            c.args(["-jar", "apkeditor.jar"]);
+        }
+        run_logged(c.args(args).current_dir(dir), &log, cancel)
     };
     let r = run();
     let _ = std::fs::remove_file(&jar);
+    if quick {
+        let _ = std::fs::remove_file(&names);
+    }
     let _ = std::fs::remove_file(&log);
     let (ok, text) = r?;
     if ok { Ok(()) } else { Err(io::Error::other(format!("{fail}\n{}", reason(&text)))) }

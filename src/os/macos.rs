@@ -16,7 +16,7 @@ pub const JADX_FILE: &str = "이름이 jadx-gui인";
 pub const NO_JADX: &str = "디컴파일한 코드를 보려면 jadx가 필요합니다. 터미널에서 아래 명령으로 설치한 뒤 다시 시도하세요.";
 /// Installs jadx
 pub const JADX_INSTALL: Option<&str> = Some("brew install jadx");
-pub const SEARCH_HINT: &str = "패키지 이름 검색 (Cmd+F)";
+pub const SEARCH_HINT: &str = "앱 이름, 패키지 검색 (Cmd+F)";
 pub const REFRESH_HINT: &str = "새로 고침 (Cmd+R)";
 pub const REFRESH_KEY: &str = "Cmd+R";
 pub const NEW_LINE: &str = "\n";
@@ -212,6 +212,23 @@ pub fn open_console(adb: &Path, serial: &str, title: &str, remote: &str) -> io::
 
 /// winit's own theme command is enough here.
 pub fn sync_titlebar(_ctx: &egui::Context, _dark: bool) {}
+
+/// The memory of this Mac in bytes.
+pub fn memory() -> u64 {
+    let (mut n, mut len) = (0u64, size_of::<u64>());
+    let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0) };
+    if r == 0 { n } else { 0 }
+}
+
+/// Makes `dir/name` lead to the folder `to`, a path from `dir`.
+pub fn link_dir(dir: &Path, name: &str, to: &str) -> io::Result<()> {
+    std::os::unix::fs::symlink(to, dir.join(name))
+}
+
+/// Removes such a link and nothing it leads to.
+pub fn unlink_dir(link: &Path) -> io::Result<()> {
+    std::fs::remove_file(link)
+}
 
 #[cfg(test)]
 mod tests {

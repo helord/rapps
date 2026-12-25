@@ -13,7 +13,7 @@ pub const JADX_FILE: &str = "이름이 jadx-gui로 시작하는 .exe나 .bat";
 pub const NO_JADX: &str = "디컴파일한 코드를 보려면 jadx-gui가 필요합니다. 아래에서 jadx-gui 파일을 지정해 주세요.";
 /// Installs jadx
 pub const JADX_INSTALL: Option<&str> = None;
-pub const SEARCH_HINT: &str = "패키지 이름 검색 (Ctrl+F)";
+pub const SEARCH_HINT: &str = "앱 이름, 패키지 검색 (Ctrl+F)";
 pub const REFRESH_HINT: &str = "새로 고침 (F5)";
 pub const REFRESH_KEY: &str = "F5";
 pub const NEW_LINE: &str = "\r\n";
@@ -239,6 +239,33 @@ pub fn sync_titlebar(ctx: &egui::Context, dark: bool) {
         EnumThreadWindows(GetCurrentThreadId(), Some(each), want as LPARAM);
     }
     LAST.store(want, Ordering::Relaxed);
+}
+
+/// The memory of this PC in bytes.
+pub fn memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys }
+}
+
+/// Makes `dir/name` lead to the folder `to`, a path from `dir`. A junction: a real link would need
+/// administrator rights. Neither may have characters that mean something to cmd.
+pub fn link_dir(dir: &Path, name: &str, to: &str) -> io::Result<()> {
+    let plain = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b".\\".contains(&b));
+    // cmd does not start in a network folder but in that of Windows
+    let network = matches!(dir.components().next(), Some(std::path::Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)));
+    if !plain(name) || !plain(to) || network {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let mut c = Command::new("cmd.exe");
+    let out = no_window(c.args(["/d", "/c", "mklink", "/J", name, to]).current_dir(dir)).output()?;
+    // It also succeeds when the folder is not there
+    if out.status.success() && dir.join(name).is_dir() { Ok(()) } else { Err(io::ErrorKind::Unsupported.into()) }
+}
+
+/// Removes such a link and nothing it leads to.
+pub fn unlink_dir(link: &Path) -> io::Result<()> {
+    std::fs::remove_dir(link)
 }
 
 #[cfg(test)]

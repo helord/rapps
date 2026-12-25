@@ -175,6 +175,16 @@ pub fn shell(serial: &str, cmd: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// The bytes a command on the phone writes, unlike `shell` never changed on the way.
+pub fn exec(serial: &str, cmd: &str) -> io::Result<Vec<u8>> {
+    let mut s = connect()?;
+    request(&mut s, &format!("host:transport:{serial}"))?;
+    request(&mut s, &format!("exec:{cmd}"))?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out)?;
+    Ok(out)
+}
+
 pub fn current_user(serial: &str) -> io::Result<u32> {
     Ok(shell(serial, "am get-current-user")?.trim().parse().unwrap_or(0))
 }
@@ -253,18 +263,23 @@ pub fn list_apps(serial: &str) -> io::Result<Vec<App>> {
     // Naming the user keeps `pm` from failing on profiles the shell may not read (Secure Folder)
     let user = current_user(serial)?;
     let u = format!("--user {user}");
-    let mut all = shell(serial, &format!("pm list packages -f -i --show-versioncode {u}"))?;
+    let ask = |what: &str| shell(serial, &format!("pm list packages {what} {u}"));
+    // Together they take the phone hardly longer than one
+    let (all, system, disabled) = std::thread::scope(|s| {
+        let (system, disabled) = (s.spawn(|| ask("-s")), s.spawn(|| ask("-d")));
+        let failed = |_| Err(io::ErrorKind::Other.into());
+        (ask("-f -i --show-versioncode"), system.join().unwrap_or_else(failed), disabled.join().unwrap_or_else(failed))
+    });
+    let mut all = all?;
     if !has_packages(&all) {
         // Android 7 and older do not know --show-versioncode
-        all = shell(serial, &format!("pm list packages -f -i {u}"))?;
+        all = ask("-f -i")?;
     }
     if !has_packages(&all) {
         let m = all.trim();
         return Err(io::Error::other(if m.is_empty() { "폰이 앱 목록을 보내지 않았습니다." } else { m }.to_string()));
     }
-    let system = shell(serial, &format!("pm list packages -s {u}"))?;
-    let disabled = shell(serial, &format!("pm list packages -d {u}"))?;
-    Ok(parse_apps(&all, &system, &disabled))
+    Ok(parse_apps(&all, &system?, &disabled?))
 }
 
 fn has_packages(s: &str) -> bool {

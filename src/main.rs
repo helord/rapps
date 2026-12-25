@@ -7,6 +7,7 @@ mod case;
 mod export;
 mod icons;
 mod os;
+mod parts;
 mod project;
 mod res;
 mod settings;

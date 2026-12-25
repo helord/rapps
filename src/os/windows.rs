@@ -241,6 +241,33 @@ pub fn sync_titlebar(ctx: &egui::Context, dark: bool) {
     LAST.store(want, Ordering::Relaxed);
 }
 
+/// The memory of this PC in bytes.
+pub fn memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys }
+}
+
+/// Makes `dir/name` lead to the folder `to`, a path from `dir`. A junction: a real link would need
+/// administrator rights. Neither may have characters that mean something to cmd.
+pub fn link_dir(dir: &Path, name: &str, to: &str) -> io::Result<()> {
+    let plain = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b".\\".contains(&b));
+    // cmd does not start in a network folder but in that of Windows
+    let network = matches!(dir.components().next(), Some(std::path::Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)));
+    if !plain(name) || !plain(to) || network {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let mut c = Command::new("cmd.exe");
+    let out = no_window(c.args(["/d", "/c", "mklink", "/J", name, to]).current_dir(dir)).output()?;
+    // It also succeeds when the folder is not there
+    if out.status.success() && dir.join(name).is_dir() { Ok(()) } else { Err(io::ErrorKind::Unsupported.into()) }
+}
+
+/// Removes such a link and nothing it leads to.
+pub fn unlink_dir(link: &Path) -> io::Result<()> {
+    std::fs::remove_dir(link)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

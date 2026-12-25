@@ -10,7 +10,7 @@
 //! ```
 
 use crate::export::{self, Request};
-use crate::{adb, case, os, settings, sign};
+use crate::{adb, case, os, parts, settings, sign};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -116,7 +116,7 @@ pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, st
     };
     step("디컴파일하는 중".to_string());
     let mode = if resources { "xml" } else { "raw" };
-    export::apkeditor(&java, dir, &["d", "-t", mode, "-i", &whole, "-o", "src"], cancel, "디컴파일하지 못했습니다.")?;
+    parts::decompile(&java, dir, &whole, mode, parts::jobs(), cancel)?;
     export::check(cancel)?;
     case::separate(&dir.join(&whole), &dir.join("src"))?;
     std::fs::write(dir.join("project.txt"), format!("{}\n{}\n{mode}\n", r.package, r.stem()))?;
@@ -142,8 +142,7 @@ pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String
                 return Err(io::Error::other(why));
             }
         }
-        // The cache could hide an edit made within the clock's precision
-        export::apkeditor(&java, &p.dir, &["b", "-no-cache", "-f", "-i", "src", "-o", PART], cancel, "컴파일하지 못했습니다.")?;
+        parts::compile(&java, &p.dir, PART, parts::jobs(), cancel)?;
         export::check(cancel)?;
         step("서명하는 중".to_string());
         sign::sign(&part, &signer)?;

@@ -64,7 +64,7 @@ Mac에서는 `cargo build --release`로 `target/release/rapps`가 생기고, 배
 
 `--no-java`를 붙이면 Java를 빼고 만듭니다.
 
-PR을 올리면 GitHub Actions가 Windows와 Mac에서 테스트하고 묶음을 만듭니다. 새 버전은 `Cargo.toml`의 버전과 `.github/release-notes.md`를 고쳐 `main`에 합친 뒤 `v0.1.2`처럼 태그를 푸시하면, 두 zip이 붙은 릴리스가 자동으로 생깁니다.
+PR을 올리면 GitHub Actions가 Windows와 Mac에서 테스트하고 묶음을 만듭니다. 새 버전은 `Cargo.toml`의 버전과 `.github/release-notes.md`를 고쳐 `main`에 올린 뒤 `v0.2.0`처럼 태그를 푸시하고, Windows와 Mac에서 각각 만든 zip을 GitHub 릴리스에 직접 올립니다.
 
 목록은 폰의 현재 사용자 기준이며 보안 폴더와 업무 프로필의 앱은 나오지 않습니다.
 

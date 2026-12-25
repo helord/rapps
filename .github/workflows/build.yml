@@ -1,10 +1,7 @@
-# Tests and packages rapps on Windows and macOS for every pull request. A tag such as v0.1.2 also
-# makes the release, with one zip per system and the text of .github/release-notes.md.
+# Tests and packages rapps on Windows and macOS for every pull request. Releases are made by hand.
 name: build
 on:
   pull_request:
-  push:
-    tags: ['v*']
 permissions:
   contents: read
 concurrency:
@@ -38,19 +35,3 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
-  release:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { path: zips, merge-multiple: true }
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag does not fit version $version" >&2; exit 1; }
-          gh release create "$GITHUB_REF_NAME" zips/*.zip --verify-tag --title "rapps $version" --notes-file .github/release-notes.md

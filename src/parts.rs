@@ -43,14 +43,14 @@ fn divide(mut all: Vec<(String, u64)>, n: usize) -> Vec<Vec<String>> {
 }
 
 /// Runs APKEditor once for each folder and its arguments, all at the same time. When one fails the others are stopped.
-fn run_all(java: &Path, all: &[(PathBuf, Vec<&str>)], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
+fn run_all(java: &Path, quick: bool, all: &[(PathBuf, Vec<&str>)], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
     let stop = AtomicBool::new(false);
     let mut results: Vec<io::Result<()>> = std::thread::scope(|s| {
         let runs: Vec<_> = all
             .iter()
             .map(|(dir, args)| {
                 let stop = &stop;
-                s.spawn(move || export::apkeditor(java, dir, args, stop, fail).inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                s.spawn(move || export::run_apkeditor(java, dir, quick, args, stop, fail).inspect_err(|_| stop.store(true, Ordering::Relaxed)))
             })
             .collect();
         while runs.iter().any(|r| !r.is_finished()) {
@@ -88,10 +88,71 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// How many classes the dex file `d` has. From version 041 on, several can follow each other in one file.
+fn classes(d: &[u8]) -> Option<u64> {
+    let (mut at, mut sum) = (0, 0);
+    while at < d.len() {
+        let h = d.get(at..at + 112).filter(|h| h.starts_with(b"dex\n"))?;
+        let int = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+        sum += u64::from(int(96));
+        if &h[4..7] < b"041".as_slice() {
+            break;
+        }
+        at += (int(32) as usize).max(112);
+    }
+    Some(sum)
+}
+
+/// Whether `src` has a file for every class of the APK.
+fn complete(apk: &Path, src: &Path) -> io::Result<bool> {
+    fn count(dir: &Path) -> io::Result<u64> {
+        let mut n = 0;
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            n += if e.file_type()?.is_dir() { count(&e.path())? } else { u64::from(Path::new(&e.file_name()).extension() == Some(OsStr::new("smali"))) };
+        }
+        Ok(n)
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(apk)?).map_err(io::Error::other)?;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(io::Error::other)?;
+        let Some(name) = f.name().strip_suffix(".dex").filter(|n| is_code(n)).map(str::to_string) else { continue };
+        let mut d = Vec::new();
+        io::copy(&mut f, &mut d)?;
+        let there = match count(&src.join("smali").join(&name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            n => n?,
+        };
+        if classes(&d) != Some(there) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Decompiles the APK `whole` in the folder `dir` into `src` there, which must not exist.
 pub fn decompile(java: &Path, dir: &Path, whole: &str, mode: &str, jobs: usize, cancel: &AtomicBool) -> io::Result<()> {
+    if cfg!(windows) {
+        let r = decompile_with(java, true, dir, whole, mode, jobs, cancel);
+        #[cfg(test)]
+        tests::lose_one(&dir.join("src"));
+        let r = r.and_then(|()| complete(&dir.join(whole), &dir.join("src")));
+        export::check(cancel)?;
+        if matches!(r, Ok(true)) {
+            return Ok(());
+        }
+        // Not a single class may be lost: then all again, exactly as APKEditor does it
+        match std::fs::remove_dir_all(dir.join("src")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    decompile_with(java, false, dir, whole, mode, jobs, cancel)
+}
+
+fn decompile_with(java: &Path, quick: bool, dir: &Path, whole: &str, mode: &str, jobs: usize, cancel: &AtomicBool) -> io::Result<()> {
     const FAIL: &str = "디컴파일하지 못했습니다.";
-    let one = || export::apkeditor(java, dir, &["d", "-t", mode, "-i", whole, "-o", "src"], cancel, FAIL);
+    let one = || export::run_apkeditor(java, dir, quick, &["d", "-t", mode, "-i", whole, "-o", "src"], cancel, FAIL);
     let mut zip = zip::ZipArchive::new(std::fs::File::open(dir.join(whole))?).map_err(io::Error::other)?;
     let mut code = Vec::new();
     for i in 0..zip.len() {
@@ -125,7 +186,7 @@ pub fn decompile(java: &Path, dir: &Path, whole: &str, mode: &str, jobs: usize, 
         all.push((p, vec!["d", "-t", "raw", "-load-dex", "1", "-i", "in.apk", "-o", "out"]));
     }
     drop(zip);
-    run_all(java, &all, cancel, FAIL)?;
+    run_all(java, quick, &all, cancel, FAIL)?;
     let (src, mut found) = (dir.join("src"), 0);
     std::fs::create_dir_all(src.join("smali"))?;
     for (p, _) in &all[1..] {
@@ -231,7 +292,7 @@ fn compile_code(java: &Path, dir: &Path, src: &Path, cache: &Path, jobs: usize, 
         }
         all.push((p, vec!["b", "-t", mode, "-no-cache", "-f", "-i", "src", "-o", "code.apk"]));
     }
-    run_all(java, &all, cancel, "컴파일하지 못했습니다.")?;
+    run_all(java, false, &all, cancel, "컴파일하지 못했습니다.")?;
     std::fs::create_dir_all(cache)?;
     for (p, _) in &all {
         for e in std::fs::read_dir(p.join("src/.cache")).into_iter().flatten().flatten() {
@@ -405,7 +466,91 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Makes `decompile` lose a file of the faster way, as if two classes had got the same one; then how often it did
+        static LOSE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn lose_one(src: &Path) {
+        if let Some(n) = LOSE.get() {
+            LOSE.set(Some(n + 1));
+            let one = files(&src.join("smali")).into_keys().find(|p| p.extension() == Some(OsStr::new("smali"))).unwrap();
+            std::fs::remove_file(src.join("smali").join(one)).unwrap();
+        }
+    }
+
+    #[test]
+    fn classes_are_counted() {
+        let dex = |version: &str, size: u32, n: u32| {
+            let mut d = vec![0u8; 120];
+            d[..8].copy_from_slice(format!("dex\n{version}\0").as_bytes());
+            d[32..36].copy_from_slice(&size.to_le_bytes());
+            d[96..100].copy_from_slice(&n.to_le_bytes());
+            d
+        };
+        assert_eq!(classes(&dex("039", 120, 7)), Some(7));
+        assert_eq!(classes(&[dex("041", 120, 7), dex("041", 120, 5)].concat()), Some(12));
+        assert_eq!(classes(&dex("041", 0, 7)[..100]), None);
+        assert_eq!(classes(&[dex("041", 120, 7), vec![1; 200]].concat()), None);
+    }
+
+    /// Names that Windows takes for the same or does not allow, in every folder: the faster way of
+    /// naming files gives the same as APKEditor's own, and a class that got lost would be noticed.
+    #[test]
+    #[cfg(windows)]
+    fn no_class_is_lost_to_its_name() {
+        let Some(java) = export::find_java() else {
+            assert!(std::env::var_os("CI").is_none(), "no Java");
+            return;
+        };
+        let (w, go) = (export::work_folder().unwrap(), AtomicBool::new(false));
+        let dir = w.path().join("a & b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/case.apk"), dir.join("in.apk")).unwrap();
+        decompile(&java, &dir, "in.apk", "raw", 1, &go).unwrap();
+        let mut names: Vec<String> = ["aux", "AUX", "Con", "nul", "COM1", "a_1", "A_1", "a-1", "A-1", "a$b", "A$B", "σ", "ς", "Σ", "é", "É", "e\u{301}", "K", "k", "\u{212a}", "ı", "i", "I", "İ", "ß", "ẞ", "가", "ſ", "s", "S", "ǆ", "ǅ"].map(String::from).into();
+        let letters = ["a", "A", "b", "B"];
+        names.extend(letters.map(String::from));
+        names.extend(letters.iter().flat_map(|a| letters.map(|b| format!("{a}{b}"))));
+        names.extend(["x".repeat(240), "X".repeat(240), "x".repeat(300), "X".repeat(300), "x".repeat(299) + "y"]);
+        let mut n = 0;
+        for dex in ["classes", "classes2", "classes3", "classes4"] {
+            let to = dir.join("src/smali").join(dex);
+            std::fs::create_dir_all(&to).unwrap();
+            for folder in ["", "a/", "A/", "aux/", "AUX/", "a/b/", "A/B/", "σ/", "ς/"] {
+                for name in &names {
+                    std::fs::write(to.join(format!("f{n}.smali")), format!(".class public L{folder}{name};\n.super Ljava/lang/Object;\n\n.field public static final id:I = {n:#x}\n")).unwrap();
+                    n += 1;
+                }
+            }
+        }
+        compile(&java, &dir, "all.apk", 4, &go).unwrap();
+        let src = dir.join("src");
+        for jobs in [1, 4] {
+            std::fs::remove_dir_all(&src).unwrap();
+            decompile_with(&java, false, &dir, "all.apk", "raw", jobs, &go).unwrap();
+            let own = files(&src);
+            assert_eq!(own.keys().filter(|p| p.extension() == Some(OsStr::new("smali"))).count(), n);
+            assert!(complete(&dir.join("all.apk"), &src).unwrap());
+
+            std::fs::remove_dir_all(&src).unwrap();
+            decompile_with(&java, true, &dir, "all.apk", "raw", jobs, &go).unwrap();
+            assert!(own == files(&src), "{jobs}");
+
+            std::fs::remove_dir_all(&src).unwrap();
+            LOSE.set(Some(0));
+            decompile(&java, &dir, "all.apk", "raw", jobs, &go).unwrap();
+            assert_eq!(LOSE.replace(None), Some(1));
+            assert!(own == files(&src), "done again by APKEditor alone");
+            assert!(!dir.join("names.jar").exists() && !dir.join(PARTS).exists());
+        }
+        let one = files(&src.join("smali")).into_keys().next().unwrap();
+        std::fs::remove_file(src.join("smali").join(one)).unwrap();
+        assert!(!complete(&dir.join("all.apk"), &src).unwrap());
+    }
+
     /// Takes minutes. RAPPS_BIG is a folder with `in.apk`, which gets the results; RAPPS_JOBS how many at once.
+    /// With RAPPS_ORIGINAL only APKEditor itself names the files.
     /// To compare two results: `src/smali` must be the same file by file, and so must every entry of
     /// `out.apk` but resources.arsc. For that one compare `aapt2 dump resources out.apk`, see above.
     #[test]
@@ -414,7 +559,12 @@ mod tests {
         let (dir, java, go) = (PathBuf::from(std::env::var("RAPPS_BIG").unwrap()), export::find_java().unwrap(), AtomicBool::new(false));
         let jobs = std::env::var("RAPPS_JOBS").map_or_else(|_| jobs(), |n| n.parse().unwrap());
         let t = std::time::Instant::now();
-        decompile(&java, &dir, "in.apk", "xml", jobs, &go).unwrap();
+        if std::env::var_os("RAPPS_ORIGINAL").is_some() {
+            decompile_with(&java, false, &dir, "in.apk", "xml", jobs, &go).unwrap();
+        } else {
+            decompile_with(&java, cfg!(windows), &dir, "in.apk", "xml", jobs, &go).unwrap();
+            println!("every class is there: {} after {:.0?}", complete(&dir.join("in.apk"), &dir.join("src")).unwrap(), t.elapsed());
+        }
         println!("{jobs} at once: decompiled in {:.0?}", t.elapsed());
         let t = std::time::Instant::now();
         compile(&java, &dir, "out.apk", jobs, &go).unwrap();

@@ -138,7 +138,7 @@ cargo test phone -- --ignored --nocapture
 
 ## 포함된 프로그램
 
-[APKEditor](https://github.com/REAndroid/APKEditor) 1.4.9 (Apache License 2.0)가 실행 파일에 들어 있습니다. 배포할 때는 [라이선스](assets/APKEditor-LICENSE.txt)를 함께 넣어 주세요.
+[APKEditor](https://github.com/REAndroid/APKEditor) 1.4.9 (Apache License 2.0)가 실행 파일에 들어 있습니다. 배포할 때는 [라이선스](assets/APKEditor-LICENSE.txt)를 함께 넣어 주세요. Windows에서는 smali 파일의 이름을 더 빨리 정하도록 고친 클래스 세 개를 함께 씁니다. 무엇을 고쳤는지는 [assets/names](assets/names)에 있으며, 원본 jar는 그대로입니다. APKEditor를 올리면 `assets/names/make.py`를 다시 실행하세요.
 
 화면 글꼴 [Pretendard](https://github.com/orioncactus/pretendard) 1.3.9 (SIL Open Font License 1.1)도 실행 파일에 들어 있습니다. 마찬가지로 [라이선스](assets/Pretendard-LICENSE.txt)를 함께 넣어 주세요.
 

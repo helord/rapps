@@ -30,6 +30,8 @@ pub struct Stage {
     /// How long the latest moving frames took
     slow: Vec<f32>,
     last: Option<f64>,
+    /// The size of its place, and when it last changed
+    size: (egui::Vec2, f64),
     /// The icon in full size, for the flat view
     icon: Option<(Weak<Art>, egui::TextureHandle)>,
 }
@@ -52,6 +54,8 @@ impl Move {
 const SECS: [f64; 3] = [1.0, 1.2, 0.4];
 /// While a task runs: enough for a light that wanders, and leaves the PC to the task
 const FRAME: f64 = 1.0 / 30.0;
+/// While the window is being resized every picture has another size; the fine one comes after that
+const SETTLE: f64 = 0.15;
 /// Pixels drawn at most, whatever the screen: about a stage on a full HD one
 const PIXELS: f32 = 800_000.0;
 /// How many times that for a picture at rest, which is drawn once. A Mac's screen has four pixels
@@ -68,7 +72,7 @@ pub struct Pose {
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { level: Level::Full, format: None, moves: Default::default(), app: String::new(), slow: Vec::new(), last: None, icon: None }
+        Stage { level: Level::Full, format: None, moves: Default::default(), app: String::new(), slow: Vec::new(), last: None, size: (egui::Vec2::ZERO, f64::MIN), icon: None }
     }
 }
 
@@ -99,6 +103,7 @@ impl Stage {
         if self.app != app {
             // Another app starts as one block
             self.app = app.to_string();
+            self.size = (rect.size(), f64::MIN);
             self.moves = [Move { start: now, ..Default::default() }; 3];
         }
         for (m, (to, secs)) in self.moves.iter_mut().zip([(pose.open[0], SECS[0]), (pose.open[1], SECS[1]), (pose.busy, SECS[2])]) {
@@ -131,7 +136,14 @@ impl Stage {
         };
         let ppp = ui.ctx().pixels_per_point();
         let full = rect.size() * ppp;
-        let fine = !changing && light == 0.0;
+        if self.size.0 != rect.size() {
+            self.size = (rect.size(), now);
+        }
+        let settled = now - self.size.1 >= SETTLE;
+        if !settled {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(SETTLE));
+        }
+        let fine = settled && !changing && light == 0.0;
         let scale = scale(self.level, fine, full);
         let size = [(full.x * scale).round().max(1.0), (full.y * scale).round().max(1.0)];
         let c = canvas.to_array().map(|v| v as f32 / 255.0);
@@ -375,6 +387,26 @@ mod tests {
         let last = play(&mut s, &ctx, &mut t, 3.0, 0.016, Pose { open: [true; 2], busy: true });
         assert!(t - last < 0.1, "a light wanders while a task runs");
         assert_eq!(s.level, Level::Full);
+    }
+
+    #[test]
+    fn the_fine_picture_waits_for_the_window() {
+        let (mut s, ctx) = (Stage { format: Some(wgpu::TextureFormat::Bgra8Unorm), ..Default::default() }, egui::Context::default());
+        let art = Arc::new(crate::art::plain(&ctx));
+        let mut show = |time: f64, width: f32| {
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2000.0, 700.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                s.show(ui, Rect::from_min_size(Pos2::ZERO, vec2(width, 370.0)), (pos2(600.0, 180.0), 100.0), true, "a", &art, egui::Color32::BLACK, Pose { open: [false; 2], busy: false });
+            });
+            out.textures_delta.clear();
+            (time - s.size.1 >= SETTLE, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        };
+        assert!(show(1.0, 900.0).0, "at once when an app is opened");
+        for i in 1..20 {
+            let (fine, again) = show(1.0 + i as f64 * 0.05, 900.0 + i as f32);
+            assert!(!fine && again <= Duration::from_millis(150), "drawn again soon: {fine} {again:?}");
+        }
+        assert!(show(2.2, 919.0).0);
     }
 
     #[test]

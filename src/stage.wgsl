@@ -136,7 +136,10 @@ fn shade(p: vec3f, rd: vec3f, id: i32, full: bool) -> vec3f {
   let face = smoothstep(0.85, 0.98, ln.z);
   if (id == 0) {
     let art = lin(textureSampleLevel(tex, smp, vec2f(q.x, -q.y) * 0.5 + 0.5, 0.0).rgb);
-    let body = mix(u.tint.rgb * 0.10 + 0.045, art, face);
+    // Where the front bends away from the eye, less than a pixel of its edge is seen: in the colour
+    // of the side it would be a dotted line around a light icon
+    let bend = smoothstep(0.45, 0.15, dot(n, -rd)) * smoothstep(0.42, 0.58, ln.z);
+    let body = mix(u.tint.rgb * 0.10 + 0.045, art, max(face, bend));
     let lit = body * (0.42 * ao + 1.05 * dif);
     return lit + refl * (0.035 + 0.75 * fres) * mix(1.0, 0.75, face) + vec3f(0.8, 0.9, 1.0) * scan(q) * 1.4;
   }

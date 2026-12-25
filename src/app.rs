@@ -1563,6 +1563,7 @@ mod tests {
         time: f64,
         shapes: Vec<egui::epaint::ClippedShape>,
         commands: Vec<egui::ViewportCommand>,
+        copied: Vec<String>,
     }
 
     impl Win {
@@ -1579,7 +1580,7 @@ mod tests {
             app.apps = (0..300)
                 .map(|i| App { package: format!("com.example.app{i:03}"), system: false, disabled: false, version_code: Some("1".into()), installer: None, path: format!("/data/app/{}/base.apk", "x".repeat(100)) })
                 .collect();
-            let mut w = Win { ctx, app, size, time: 0.0, shapes: Vec::new(), commands: Vec::new() };
+            let mut w = Win { ctx, app, size, time: 0.0, shapes: Vec::new(), commands: Vec::new(), copied: Vec::new() };
             w.frame(vec![]);
             w.frame(vec![]);
             w
@@ -1609,6 +1610,7 @@ mod tests {
             out.textures_delta.clear();
             self.commands = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
             self.shapes = std::mem::take(&mut out.shapes);
+            self.copied.extend(out.platform_output.commands.into_iter().filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None }));
         }
 
         fn button(&mut self, pos: Pos2, pressed: bool) {
@@ -1687,6 +1689,26 @@ mod tests {
             egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn copy_from_the_menu_of_an_app() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        let app = w.app.apps[3].clone();
+        for (item, text) in [("패키지 이름 복사", &app.package), ("APK 위치 복사", &app.path)] {
+            w.frame(vec![]);
+            let at = find(&w.shapes, &app.package).unwrap();
+            w.frame(vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                w.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            w.click(item);
+            assert_eq!(std::mem::take(&mut w.copied), [text.as_str()]);
+            assert!(w.app.note.contains(text.as_str()));
+        }
+        // Without this egui keeps copied text to itself, and nothing above would notice
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.lines().any(|l| l.starts_with("eframe = ") && l.contains("\"clipboard\"")));
     }
 
     #[test]

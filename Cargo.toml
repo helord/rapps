@@ -6,8 +6,9 @@ rust-version = "1.95"
 description = "Shows the apps installed on a connected Android phone (over adb)"
 
 [dependencies]
-# Same UI stack as rhex: egui drawn with Direct3D 12 (WARP software renderer as fallback), on a Mac with Metal
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "system_fonts", "wgpu_no_default_features"] }
+# Same UI stack as rhex: egui drawn with Direct3D 12 (WARP software renderer as fallback), on a Mac with Metal.
+# Without "clipboard" copying seems to work but reaches no other program
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu_no_default_features"] }
 egui = "0.38"
 rfd = "0.18"
 # App icons: pictures, and the vector drawings Android has for most of them

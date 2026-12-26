@@ -132,7 +132,12 @@ cargo test phone -- --ignored --nocapture
 | 파일 | 내용 |
 |---|---|
 | `src/adb.rs` | adb 서버와 통신: 기기 추적, 앱 목록, 파일 복사 |
-| `src/app.rs` | 화면과 화면 테스트 |
+| `src/app.rs` | 창의 상태와 화면 배치, 종료 |
+| `src/app/list.rs` | 기기와 앱 목록, 상태 표시줄 |
+| `src/app/workspace.rs` | 작업창 |
+| `src/app/dialogs.rs` | 설정, 질문, 결과 창 |
+| `src/app/jobs.rs` | 파일 열기, 추출, 디컴파일, 컴파일, 설치 시작 |
+| `src/app/tests.rs` | 화면 테스트 |
 | `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
 | `src/file.rs` | 받은 APK 파일 읽기: 앱 정보, 묶음 풀기, 내용 비교 |
 | `src/project.rs` | 작업 폴더: 디컴파일과 컴파일(APKEditor 실행) |

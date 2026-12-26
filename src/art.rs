@@ -25,7 +25,7 @@ const MAX_FILE: u64 = 16 << 20;
 pub struct Art {
     /// `None` when the app does not say
     pub label: Option<String>,
-    /// RGBA, opaque
+    /// RGBA, opaque; empty for an app in the list, see [`Gallery::full`]
     pub pixels: Vec<u8>,
     /// The colour the icon has most of, linear
     pub tint: [f32; 3],
@@ -802,6 +802,9 @@ const READERS: usize = 8;
 /// Reads names and icons away from the window, those on the screen first.
 pub struct Gallery {
     shared: Arc<Shared>,
+    dir: PathBuf,
+    /// The app that was last asked for in full
+    full: Mutex<Option<(u64, Arc<Art>)>>,
 }
 
 /// An app that was replaced is installed in another place or has another version.
@@ -831,21 +834,25 @@ impl Gallery {
                 };
                 drop(q);
                 let file = dir.join(format!("{key:016x}"));
-                let found = kept(&file).or_else(|| {
+                let found = kept(&file).map(|k| (k, true)).or_else(|| {
                     // A damaged APK must not end the reading of all others
                     let new = std::panic::catch_unwind(|| fetch(&serial, &app.path)).ok()?.ok()?;
-                    let _ = keep(&file, new.0.as_deref(), new.1.as_deref());
-                    Some(new)
+                    let safe = keep(&file, new.0.as_deref(), new.1.as_deref()).is_ok();
+                    Some((new, safe))
                 });
-                if let Some((label, icon)) = found {
+                if let Some(((label, icon), safe)) = found {
                     let mut art = Art::new(label, icon);
                     art.shrink(&ctx, &app.package);
+                    if safe {
+                        // A quarter of a megabyte for each app; the file has them for the one that is opened
+                        art.pixels = Vec::new();
+                    }
                     s.lock().done.insert(key, Some(Arc::new(art)));
                     ctx.request_repaint();
                 }
             });
         }
-        Gallery { shared }
+        Gallery { shared, dir, full: Mutex::default() }
     }
 
     /// The name and icon of an app shown in `frame`, once they are there.
@@ -857,6 +864,23 @@ impl Gallery {
             self.shared.wake.notify_one();
         }
         found
+    }
+
+    /// The same with the icon in full size, for the one app whose workspace is open.
+    pub fn full(&self, serial: &str, a: &App, frame: u64) -> Option<Arc<Art>> {
+        let known = self.get(serial, a, frame)?;
+        if !known.pixels.is_empty() {
+            return Some(known);
+        }
+        let key = key(serial, a);
+        let mut full = self.full.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, art)) = full.as_ref().filter(|f| f.0 == key) {
+            return Some(art.clone());
+        }
+        let icon = kept(&self.dir.join(format!("{key:016x}"))).and_then(|k| k.1);
+        let art = Arc::new(Art::new(known.label.clone(), icon));
+        *full = Some((key, art.clone()));
+        Some(art)
     }
 
     /// The app's name if it is known already.
@@ -985,6 +1009,35 @@ mod tests {
         assert_eq!(rest, [6, 5, 9, 2, 3]);
         q.done.insert(6, Some(Arc::new(blank())));
         assert!(q.get(6, "", &app(6), 9).is_some() && q.wanted.is_empty(), "read once");
+    }
+
+    #[test]
+    fn only_the_opened_app_keeps_its_large_icon() {
+        let w = crate::export::work_folder().unwrap();
+        let app = |n: &str| App { package: n.into(), system: false, disabled: false, version_code: None, installer: None, path: String::new() };
+        let (a, b) = (app("a"), app("b"));
+        let file = |a: &App| w.path().join(format!("{:016x}", key("S", a)));
+        let red: Vec<u8> = [200, 30, 40, 255].repeat((SIZE * SIZE) as usize);
+        keep(&file(&a), Some("이름"), Some(&red)).unwrap();
+        keep(&file(&b), None, None).unwrap();
+        let ctx = egui::Context::default();
+        let g = Gallery::new(&ctx, w.path().to_path_buf());
+        let wait = |a: &App| {
+            for _ in 0..500 {
+                if let Some(x) = g.get("S", a, 1) {
+                    return x;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("not read");
+        };
+        let (x, y) = (wait(&a), wait(&b));
+        assert!(x.pixels.is_empty() && x.small.is_some() && y.pixels.is_empty());
+        let full = g.full("S", &a, 1).unwrap();
+        assert_eq!((&full.pixels, full.label.as_deref(), full.tint), (&red, Some("이름"), x.tint));
+        assert!(Arc::ptr_eq(&full, &g.full("S", &a, 2).unwrap()), "read once");
+        assert_eq!(g.full("S", &b, 3).unwrap().pixels, blank().pixels, "one without an icon");
+        assert_eq!(g.full("S", &a, 4).unwrap().pixels, red);
     }
 
     #[test]

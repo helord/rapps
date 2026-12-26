@@ -28,9 +28,9 @@ static MEDIUM: &[u8] = include_bytes!("../assets/Pretendard-Medium.otf");
 fn setup_fonts(ctx: &egui::Context) {
     use egui::FontFamily::{Monospace, Name, Proportional};
     let mut fonts = egui::FontDefinitions::default();
-    let mut load = |name: &str, files: &[&str]| match files.iter().find_map(|f| std::fs::read(os::fonts().join(f)).ok()) {
+    let mut load = |name: &str, files: &[&str]| match files.iter().find_map(|f| os::font(&os::fonts().join(f))) {
         Some(data) => {
-            fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(data)));
+            fonts.font_data.insert(name.to_owned(), Arc::new(data));
             true
         }
         None => false,
@@ -105,6 +105,7 @@ fn clean_up() {
 fn main() -> eframe::Result {
     #[cfg(windows)]
     settings::take_over();
+    export::sweep();
     // A Mac app has its icon in the bundle
     let icon = if os::bundle().is_some() { egui::IconData::default() } else { icon() };
     let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([420.0, 300.0]).with_icon(Arc::new(icon));

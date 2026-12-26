@@ -97,6 +97,26 @@ pub fn work_folder() -> io::Result<Folder> {
     new_folder(&root, &format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Work folders in `root` that a program which was ended by force left behind. Not those of one that
+/// is running, nor new ones: on a shared folder it may run on another PC.
+pub fn leftovers(root: &Path, age: Duration, running: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+    let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t >= age);
+    let left = |e: &std::fs::DirEntry| {
+        let name = e.file_name();
+        let Some((pid, n)) = name.to_str().and_then(|n| n.split_once('-')) else { return false };
+        e.file_type().is_ok_and(|t| t.is_dir()) && n.starts_with(|c: char| c.is_ascii_digit()) && pid.parse().is_ok_and(|p| !running(p)) && old(e)
+    };
+    std::fs::read_dir(root).into_iter().flatten().flatten().filter(left).map(|e| e.path()).collect()
+}
+
+/// Deletes such folders, away from the window. To be called before this program makes its first.
+pub fn sweep() {
+    let all = leftovers(&settings::home().join("temp"), Duration::from_secs(24 * 60 * 60), |pid| pid != std::process::id() && os::may_be_us(pid));
+    if !all.is_empty() {
+        std::thread::spawn(move || all.iter().for_each(|d| drop(std::fs::remove_dir_all(d))));
+    }
+}
+
 pub fn check(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "취소했습니다.")) } else { Ok(()) }
 }
@@ -257,6 +277,35 @@ pub fn run_logged(c: &mut Command, log: &Path, cancel: &AtomicBool) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_what_was_left_behind() {
+        let w = work_folder().unwrap();
+        for n in ["11-0", "11-3 (2)", "22-0", "11", "a-1", "11-x", "mine"] {
+            std::fs::create_dir(w.path().join(n)).unwrap();
+        }
+        std::fs::write(w.path().join("11-9"), "a file").unwrap();
+        let find = |age| {
+            let mut v: Vec<String> = leftovers(w.path(), age, |pid| pid == 22).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(find(Duration::ZERO), ["11-0", "11-3 (2)"]);
+        assert!(find(Duration::from_secs(60)).is_empty(), "new ones may be in use on another PC");
+        assert!(leftovers(&w.path().join("none"), Duration::ZERO, |_| false).is_empty());
+    }
+
+    #[test]
+    fn knows_whether_it_is_running() {
+        assert!(os::may_be_us(std::process::id()));
+        // Another program, then none at all
+        let mut c = if cfg!(windows) { Command::new("ping.exe") } else { Command::new("/bin/sleep") };
+        let mut c = os::no_window(&mut c).args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"] }).stdout(Stdio::null()).spawn().unwrap();
+        assert!(!os::may_be_us(c.id()));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(!os::may_be_us(c.id()));
+    }
 
     #[test]
     fn names_from_the_phone_cannot_leave_the_folder() {

@@ -39,6 +39,8 @@ enum Msg {
     Given(Vec<PathBuf>),
     /// They were read; `None` when it was cancelled
     Opened(Option<Result<Apks, String>>),
+    /// The bytes in jadx's cache, and whether some of it could not be deleted
+    Cache(u64, bool),
     /// The place chosen in the settings
     Picked(Pick, PathBuf),
 }
@@ -57,6 +59,8 @@ enum Pick {
 struct Setup {
     /// The jadx-gui in use
     jadx: Option<PathBuf>,
+    /// The bytes in its cache; `None` while they are counted or deleted
+    cache: Option<u64>,
     /// What is missing or went wrong
     error: String,
 }
@@ -140,6 +144,13 @@ struct Job {
     of: Option<For>,
 }
 
+impl Job {
+    /// How long closing the window waits for it
+    fn wait(&self) -> Duration {
+        if self.finish { FINISH_WAIT } else { CLOSE_WAIT }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
@@ -210,7 +221,7 @@ pub struct Rapps {
     depth: bool,
 }
 
-/// Closing again after this long no longer waits for the export
+/// Closing again after this long no longer waits for the job
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Longest wait for a job that has to finish
 const FINISH_WAIT: Duration = Duration::from_secs(120);
@@ -399,7 +410,12 @@ impl Rapps {
                     self.result = r;
                 }
                 Msg::Worked(task, r) => {
-                    let of = self.job.take().and_then(|j| j.of);
+                    let job = self.job.take();
+                    if job.as_ref().is_some_and(|j| j.finish) && matches!(r, Some(Err(_))) {
+                        // The app may be gone from the phone: say so instead of closing
+                        self.closing = None;
+                    }
+                    let of = job.and_then(|j| j.of);
                     let now = self.now();
                     let here = of.as_ref().is_none_or(|o| now.as_ref().is_some_and(|n| (&n.package, n.files) == (&o.package, o.files)));
                     if !matches!(task, Task::Decompile | Task::Build) && self.ready() {
@@ -471,6 +487,14 @@ impl Rapps {
                         None => {}
                     }
                 }
+                Msg::Cache(size, left) => {
+                    if let Some(s) = &mut self.setup {
+                        s.cache = Some(size);
+                        if left {
+                            s.error = "jadx 캐시의 일부를 지우지 못했습니다. jadx를 닫고 다시 비워 주세요.".to_string();
+                        }
+                    }
+                }
                 Msg::Picked(Pick::Projects, p) => self.set_place(Pick::Projects, Some(p)),
                 Msg::Picked(Pick::Jadx, p) => {
                     if work::is_jadx(&p) {
@@ -532,7 +556,7 @@ impl Rapps {
         if self.ctx.input(|i| i.viewport().close_requested()) {
             // Exiting now would leave half-copied files and a running Java behind
             if let Some(j) = &self.job {
-                if self.closing.is_none_or(|t| t.elapsed() < CLOSE_WAIT) {
+                if self.closing.is_none_or(|t| t.elapsed() < j.wait()) {
                     j.cancel.store(true, Ordering::Relaxed);
                     self.closing.get_or_insert_with(Instant::now);
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -664,7 +688,8 @@ impl Rapps {
     /// Runs a task away from the UI thread. `f` returns `None` when no file was chosen.
     fn run_task(&mut self, task: Task, text: &str, f: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> std::io::Result<Option<String>> + Send + 'static) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone(), finish: text == REPLACING, of: self.now() });
+        let finish = text == REPLACING;
+        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone(), finish, of: self.now() });
         self.note.clear();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -673,7 +698,8 @@ impl Rapps {
                 ctx.request_repaint();
             };
             let out = f(&cancel, &|s| send(Msg::Step(s)));
-            let stopped = cancel.load(Ordering::Relaxed) && out.is_err();
+            // One that has to finish can fail after it was cancelled, which the user has to know
+            let stopped = cancel.load(Ordering::Relaxed) && out.as_ref().is_err_and(|e| !finish || e.kind() == std::io::ErrorKind::Interrupted);
             send(Msg::Worked(task, if stopped { None } else { out.map_err(|e| e.to_string()).transpose() }));
         });
     }
@@ -687,7 +713,19 @@ impl Rapps {
     }
 
     fn open_setup(&mut self, error: &str) {
-        self.setup = Some(Setup { jadx: work::find_jadx(self.jadx.as_deref()), error: error.to_string() });
+        self.setup = Some(Setup { jadx: work::find_jadx(self.jadx.as_deref()), cache: None, error: error.to_string() });
+        self.look_at_cache(false);
+    }
+
+    /// Counts what jadx has in its cache, after deleting it if `empty`.
+    fn look_at_cache(&self, empty: bool) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let dir = work::jadx_cache();
+            let left = empty && !work::empty(&dir);
+            let _ = tx.send(Msg::Cache(work::size(&dir), left));
+            ctx.request_repaint();
+        });
     }
 
     fn set_place(&mut self, what: Pick, place: Option<PathBuf>) {
@@ -897,7 +935,7 @@ impl Rapps {
             (Act::AppConsole, icons::CONSOLE, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
         ] });
         let installed = file.and_then(|_| self.on_phone(&a.package)).map(|i| i.version_code.clone().unwrap_or("-".to_string()));
-        let art = file.map(|f| f.art.clone()).or_else(|| self.art(a));
+        let art = file.map(|f| f.art.clone()).or_else(|| self.gallery.as_ref()?.full(self.selected.as_deref()?, a, self.ctx.cumulative_frame_nr()));
         let short = a.package.rsplit('.').next().unwrap_or(&a.package);
         let label = art.as_ref().and_then(|x| x.label.as_deref()).unwrap_or(short).to_string();
         let art = art.unwrap_or_else(|| self.plain.clone());
@@ -1072,71 +1110,88 @@ impl Rapps {
         let t = theme::tokens(self.dark);
         let root = self.root();
         let (mut pick, mut reset, mut close) = (None, None, false);
-        let (mut depth, mut flip) = (self.depth, false);
+        let (mut depth, mut flip, mut empty) = (self.depth, false, false);
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
         let modal = egui::Modal::new(egui::Id::unique("settings")).frame(frame).show(&self.ctx, |ui| {
             ui.set_width((self.ctx.content_rect().width() - 80.0).clamp(240.0, 520.0));
-            ui.label(RichText::new("설정").size(16.0).strong());
-            if !s.error.is_empty() {
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(RichText::new(&s.error).color(t.error)).wrap());
-            }
-            ui.add_space(12.0);
-            ui.label(RichText::new("jadx-gui 위치").strong());
-            let text = match &s.jadx {
-                Some(p) => p.display().to_string(),
-                None => format!("찾지 못했습니다. {} 파일을 지정해 주세요.", os::JADX_FILE),
-            };
-            ui.add(egui::Label::new(RichText::new(text).color(if s.jadx.is_some() { t.text_weak } else { t.warn })).wrap());
-            if let (None, Some(command)) = (&s.jadx, os::JADX_INSTALL) {
+            // All of it can be reached in a small window too
+            egui::ScrollArea::vertical().max_height((self.ctx.content_rect().height() - 110.0).max(80.0)).show(ui, |ui| {
+                ui.label(RichText::new("설정").size(16.0).strong());
+                if !s.error.is_empty() {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(&s.error).color(t.error)).wrap());
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("jadx-gui 위치").strong());
+                let text = match &s.jadx {
+                    Some(p) => p.display().to_string(),
+                    None => format!("찾지 못했습니다. {} 파일을 지정해 주세요.", os::JADX_FILE),
+                };
+                ui.add(egui::Label::new(RichText::new(text).color(if s.jadx.is_some() { t.text_weak } else { t.warn })).wrap());
+                if let (None, Some(command)) = (&s.jadx, os::JADX_INSTALL) {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("설치 명령:");
+                        ui.label(RichText::new(command).monospace());
+                        if ui.button("복사").clicked() {
+                            self.ctx.copy_text(command.to_string());
+                        }
+                    });
+                }
+                if self.jadx.is_some() && self.jadx != s.jadx {
+                    ui.add(egui::Label::new(RichText::new("지정한 파일이 없어져서 자동으로 찾았습니다.").color(t.warn)).wrap());
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("설치 명령:");
-                    ui.label(RichText::new(command).monospace());
-                    if ui.button("복사").clicked() {
-                        self.ctx.copy_text(command.to_string());
+                    if ui.button("찾아보기...").clicked() {
+                        pick = Some(Pick::Jadx);
+                    }
+                    if ui.add_enabled(self.jadx.is_some(), egui::Button::new("자동으로 찾기")).clicked() {
+                        reset = Some(Pick::Jadx);
                     }
                 });
-            }
-            if self.jadx.is_some() && self.jadx != s.jadx {
-                ui.add(egui::Label::new(RichText::new("지정한 파일이 없어져서 자동으로 찾았습니다.").color(t.warn)).wrap());
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("찾아보기...").clicked() {
-                    pick = Some(Pick::Jadx);
-                }
-                if ui.add_enabled(self.jadx.is_some(), egui::Button::new("자동으로 찾기")).clicked() {
-                    reset = Some(Pick::Jadx);
-                }
+                ui.add_space(14.0);
+                ui.label(RichText::new("jadx 캐시").strong());
+                ui.add(egui::Label::new(RichText::new("jadx가 본 앱을 다시 빨리 열려고 둔 것입니다. 비워도 작업 폴더와 APK는 그대로입니다. jadx를 닫고 비우세요.").color(t.text_weak)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    empty = ui.add_enabled(s.cache.is_some_and(|n| n > 0), egui::Button::new("비우기")).clicked();
+                    ui.label(s.cache.map_or("확인하는 중".to_string(), amount));
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new("작업 폴더 위치").strong());
+                ui.add(egui::Label::new(RichText::new(root.display().to_string()).color(t.text_weak)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("위치 바꾸기...").clicked() {
+                        pick = Some(Pick::Projects);
+                    }
+                    if ui.add_enabled(self.projects.is_some(), egui::Button::new("기본 위치로")).clicked() {
+                        reset = Some(Pick::Projects);
+                    }
+                    if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
+                        show_folder(&root);
+                    }
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new("화면").strong());
+                flip = ui.checkbox(&mut depth, "앱을 입체로 보여주기").changed();
+                let text = match self.stage.level {
+                    Level::Flat => "이 PC에는 그래픽 드라이버가 없어 아이콘만 보여줍니다.",
+                    Level::Still => "이 PC에서 느려서 움직이지 않게 했습니다.",
+                    _ => "끄면 아이콘만 보여줍니다. PC가 느리거나 배터리를 아낄 때 끄세요.",
+                };
+                ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
             });
-            ui.add_space(14.0);
-            ui.label(RichText::new("작업 폴더 위치").strong());
-            ui.add(egui::Label::new(RichText::new(root.display().to_string()).color(t.text_weak)).wrap());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("위치 바꾸기...").clicked() {
-                    pick = Some(Pick::Projects);
-                }
-                if ui.add_enabled(self.projects.is_some(), egui::Button::new("기본 위치로")).clicked() {
-                    reset = Some(Pick::Projects);
-                }
-                if ui.add_enabled(root.is_dir(), egui::Button::new("폴더 열기")).clicked() {
-                    show_folder(&root);
-                }
-            });
-            ui.add_space(14.0);
-            ui.label(RichText::new("화면").strong());
-            flip = ui.checkbox(&mut depth, "앱을 입체로 보여주기").changed();
-            let text = match self.stage.level {
-                Level::Flat => "이 PC에는 그래픽 드라이버가 없어 아이콘만 보여줍니다.",
-                Level::Still => "이 PC에서 느려서 움직이지 않게 했습니다.",
-                _ => "끄면 아이콘만 보여줍니다. PC가 느리거나 배터리를 아낄 때 끄세요.",
-            };
-            ui.add(egui::Label::new(RichText::new(text).color(t.text_weak)).wrap());
             ui.add_space(14.0);
             close = ui.button("닫기").clicked();
         });
+        if empty {
+            if let Some(s) = &mut self.setup {
+                (s.cache, s.error) = (None, String::new());
+            }
+            self.look_at_cache(true);
+        }
         if flip {
             self.depth = depth;
             let saved = self.file.as_deref().map_or(Ok(()), |f| settings::save_path(&f.with_file_name(FLAT), (!depth).then_some(Path::new("flat"))));
@@ -1581,7 +1636,7 @@ impl Rapps {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(if self.closing.is_some() { "정리하고 닫는 중" } else if stopping { "취소하는 중" } else { &j.text }).truncate());
+                        ui.add(egui::Label::new(if self.closing.is_some() && j.finish { "설치를 마치면 닫습니다" } else if self.closing.is_some() { "정리하고 닫는 중" } else if stopping { "취소하는 중" } else { &j.text }).truncate());
                     });
                 });
             });
@@ -1726,7 +1781,7 @@ impl eframe::App for Rapps {
     fn on_exit(&mut self) {
         if let Some(j) = self.job.as_ref().filter(|_| self.closing.is_none()) {
             j.cancel.store(true, Ordering::Relaxed);
-            let (start, wait) = (Instant::now(), if j.finish { FINISH_WAIT } else { CLOSE_WAIT });
+            let (start, wait) = (Instant::now(), j.wait());
             while self.job.is_some() && start.elapsed() < wait {
                 self.poll();
                 std::thread::sleep(Duration::from_millis(20));
@@ -1815,6 +1870,16 @@ fn show_project(p: &Project, jadx: Option<&std::path::Path>) -> std::io::Result<
             show_folder(&p.dir);
             Ok(())
         }
+    }
+}
+
+/// A number of bytes in words.
+fn amount(n: u64) -> String {
+    match n {
+        0 => "비어 있음".to_string(),
+        n if n < 1 << 20 => "1MB 미만".to_string(),
+        n if n < 1 << 30 => format!("{}MB", n >> 20),
+        n => format!("{:.1}GB", n as f64 / (1u64 << 30) as f64),
     }
 }
 
@@ -2030,6 +2095,72 @@ mod tests {
         w.app.closing = Instant::now().checked_sub(CLOSE_WAIT);
         w.close();
         assert!(!w.commands.contains(&CancelClose));
+    }
+
+    #[test]
+    fn closing_waits_until_an_app_is_replaced() {
+        use egui::ViewportCommand::{CancelClose, Close};
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        let job = || Some(Job { text: REPLACING.to_string(), cancel: Arc::default(), finish: true, of: None });
+        // Long after the first try: the app is gone from the phone, and its new APK not there yet
+        w.app.job = job();
+        w.app.closing = Instant::now().checked_sub(CLOSE_WAIT * 3);
+        w.close();
+        assert!(w.commands.contains(&CancelClose));
+        w.app.tx.send(Msg::Worked(Task::Install, Some(Ok(String::new())))).unwrap();
+        w.frame(vec![]);
+        assert!(w.commands.contains(&Close));
+        // It failed: the window stays to say so
+        w.app.job = job();
+        w.app.closing = Some(Instant::now());
+        w.app.tx.send(Msg::Worked(Task::Install, Some(Err("no".into())))).unwrap();
+        w.frame(vec![]);
+        assert!(!w.commands.contains(&Close) && w.app.closing.is_none() && matches!(w.app.result, Some(Err(_))));
+    }
+
+    #[test]
+    fn a_failure_after_cancelling_is_told_when_the_app_is_gone() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        let mut run = |text: &str, kind| {
+            w.app.run_task(Task::Install, text, move |cancel, _| {
+                cancel.store(true, Ordering::Relaxed);
+                Err(std::io::Error::new(kind, "no"))
+            });
+            loop {
+                if let Msg::Worked(_, r) = w.app.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    return r.is_some();
+                }
+            }
+        };
+        assert!(run(REPLACING, std::io::ErrorKind::Other));
+        assert!(!run(REPLACING, std::io::ErrorKind::Interrupted), "stopped before anything was removed");
+        assert!(!run("설치 준비 중", std::io::ErrorKind::Other));
+    }
+
+    #[test]
+    fn the_settings_fit_a_small_window() {
+        let mut w = Win::new(vec2(420.0, 300.0));
+        w.app.setup = Some(Setup { jadx: None, cache: Some(0), error: String::new() });
+        w.click("닫기");
+        assert!(w.app.setup.is_none());
+    }
+
+    #[test]
+    fn the_settings_show_the_cache() {
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        w.app.setup = Some(Setup { jadx: None, cache: None, error: String::new() });
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(find(&w.shapes, "확인하는 중").is_some());
+        for (n, text) in [(0, "비어 있음"), (5, "1MB 미만"), (178 << 20, "178MB"), (3 << 29, "1.5GB")] {
+            w.app.tx.send(Msg::Cache(n, false)).unwrap();
+            w.frame(vec![]);
+            w.frame(vec![]);
+            assert!(find(&w.shapes, text).is_some(), "{text}");
+        }
+        w.app.tx.send(Msg::Cache(9, true)).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.setup.unwrap().error.contains("jadx를 닫고"));
     }
 
     impl Win {

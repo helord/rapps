@@ -29,6 +29,10 @@ pub fn fonts() -> PathBuf {
     PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")
 }
 
+pub fn font(file: &Path) -> Option<egui::FontData> {
+    std::fs::read(file).ok().map(egui::FontData::from_owned)
+}
+
 pub fn refresh_pressed(i: &egui::InputState) -> bool {
     i.key_pressed(egui::Key::F5)
 }
@@ -108,6 +112,26 @@ pub fn listener(port: u16) -> Option<u32> {
         }
     }
     None
+}
+
+/// Whether this process may be this program, running once more. Also when that cannot be found out.
+pub fn may_be_us(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject};
+    // SAFETY: plain calls on a handle that is checked and closed once; `path` has `len` characters
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        // Its id stays taken while someone still holds a handle
+        let ended = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        let known = QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        !ended && (!known || super::named_like_us(Path::new(&String::from_utf16_lossy(&path[..len as usize]))))
+    }
 }
 
 /// Ends a process if `may` agrees to its program: `ask` asks it to end, and it is killed when it

@@ -163,6 +163,39 @@ pub fn create(from: &Source, root: &Path, resources: bool, cancel: &AtomicBool, 
     Ok(Project::new(folder.keep(), stem, resources, Some(origin)))
 }
 
+/// Deletes the `.DS_Store` files that the Finder of a Mac leaves in every folder it shows. APKEditor
+/// takes them for resources and fails, or puts them into the app. One that the app `whole` has itself
+/// stays. Among the code they do no harm.
+fn drop_finder_files(src: &Path, whole: Option<&Path>) -> io::Result<()> {
+    fn find(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                find(&e.path(), out)?;
+            } else if kind.is_file() && e.file_name() == ".DS_Store" {
+                out.push(e.path());
+            }
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    for d in ["root", "resources"].map(|d| src.join(d)).iter().filter(|d| d.is_dir()) {
+        find(d, &mut found)?;
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let app = whole.and_then(|p| zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(p).ok()?)).ok());
+    for f in found {
+        let name = f.strip_prefix(src.join("root")).ok().map(|n| n.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"));
+        if !name.zip(app.as_ref()).is_some_and(|(n, app)| app.index_for_name(&n).is_some()) {
+            std::fs::remove_file(f)?;
+        }
+    }
+    Ok(())
+}
+
 /// Compiles `src` and signs the result with the key in `keys`.
 pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<PathBuf> {
     let java = java()?;
@@ -182,6 +215,7 @@ pub fn build(p: &Project, keys: &Path, cancel: &AtomicBool, step: &dyn Fn(String
                 return Err(io::Error::other(why));
             }
         }
+        drop_finder_files(&p.src(), p.whole().ok().as_deref())?;
         parts::compile(&java, &p.dir, PART, parts::jobs(), cancel)?;
         export::check(cancel)?;
         step("서명하는 중".to_string());
@@ -241,6 +275,29 @@ mod tests {
         build(&raw, &keys, &go, &|_| {}).unwrap();
     }
 
+    #[test]
+    fn what_the_finder_left_is_told_from_what_the_app_has() {
+        use std::io::Write;
+        let w = export::work_folder().unwrap();
+        let (apk, src) = (w.path().join("a.apk"), w.path().join("src"));
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&apk).unwrap());
+        z.start_file("assets/a/.DS_Store", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"theirs").unwrap();
+        z.finish().unwrap();
+        let all = ["root/assets/a/.DS_Store", "root/assets/.DS_Store", "root/assets/a/x.DS_Store", "resources/package_1/res/raw/.DS_Store"];
+        let left = |whole: Option<&Path>| {
+            for f in all.map(|f| src.join(f)) {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "x").unwrap();
+            }
+            drop_finder_files(&src, whole).unwrap();
+            all.map(|f| src.join(f).is_file())
+        };
+        assert_eq!(left(Some(&apk)), [true, false, true, false]);
+        assert_eq!(left(None), [false, false, true, false], "the original was deleted");
+        assert!(drop_finder_files(&w.path().join("none"), None).is_ok());
+    }
+
     /// The whole way of an app given as a file, with the real APKEditor.
     #[test]
     fn from_a_file_to_a_new_apk() {
@@ -259,7 +316,16 @@ mod tests {
         assert_eq!(list(&root, &first.app.package), [p.clone()]);
         assert_eq!(p.origin, Some(Origin { files: true, mark: first.mark.clone(), ours: false }));
         assert_eq!(std::fs::read(p.whole().unwrap()).unwrap(), before);
+        // The Finder was here
+        let res = std::fs::read_dir(p.src().join("resources")).unwrap().flatten().map(|e| e.path().join("res")).find(|d| d.is_dir()).unwrap();
+        let shown = std::fs::read_dir(res).unwrap().flatten().map(|e| e.path()).find(|d| d.is_dir() && !d.ends_with("values")).unwrap();
+        for d in [shown, p.src().join("root"), p.src()] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(".DS_Store"), "Bud1").unwrap();
+        }
         let built = build(&p, &w.path().join("keys"), &go, &|_| {}).unwrap();
+        let z = zip::ZipArchive::new(std::fs::File::open(&built).unwrap()).unwrap();
+        assert!(z.file_names().all(|n| !n.ends_with(".DS_Store")));
         assert_eq!(std::fs::read(&given).unwrap(), before, "the user's file is not touched");
         // The result can be given in turn, and is known as changed
         let second = open(&built);

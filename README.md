@@ -82,9 +82,9 @@ PR을 올리면 GitHub Actions가 Windows와 Mac에서 테스트하고 묶음을
 
 rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를 닫고 폴더를 지우면 전부 없어집니다.** 수정한 앱과 서명 키도 함께 지워지므로 필요하면 먼저 복사해 두세요.
 
-- `data`: 설정, 서명 키, rapps에서 연 jadx의 캐시
+- `data`: 설정, 서명 키, 앱 이름과 아이콘, rapps에서 연 jadx의 캐시(설정에서 비울 수 있음)
 - `work`: 디컴파일한 앱
-- `temp`: 작업 중에만 쓰는 임시 파일
+- `temp`: 작업 중에만 쓰는 임시 파일. 강제로 종료돼 남은 것은 하루가 지난 뒤 다시 켤 때 지움
 
 추출할 때 직접 고른 저장 위치와 설정에서 바꾼 작업 폴더 위치는 그대로 남습니다. adb가 폰 인증에 쓰는 `%USERPROFILE%\.android`와 jadx 자체 설정은 다른 프로그램과 함께 쓰는 것이라 rapps가 지우지 않습니다.
 
@@ -96,6 +96,7 @@ rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를
 
 - `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
   - 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 다른 이름으로 저장합니다(Windows는 `alias_7ccb4485`, Mac은 `X6-case1.xml`처럼). 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다. Mac에서는 리소스 이름 자체가 대소문자만 다른 앱을 `-r`로만 다시 컴파일할 수 있으며, 그때는 알려 줍니다.
+  - Mac의 Finder가 폴더에 남기는 `.DS_Store`는 컴파일할 때 지웁니다. 원본 APK에 있던 것은 그대로 둡니다.
 - `original`: 폰에 있던 APK, 또는 받은 APK 파일의 사본
 - `project.txt`: 앱과 버전, 어디에서 만들었는지, APK의 SHA-256
 - `merged.apk`: split APK를 합친 것(split 앱만)

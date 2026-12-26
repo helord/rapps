@@ -121,12 +121,48 @@ pub fn is_jadx(p: &Path) -> bool {
     os::is_jadx(&p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default())
 }
 
+/// Where jadx started from here keeps what it has read.
+pub fn jadx_cache() -> PathBuf {
+    settings::dir().join("jadx-cache")
+}
+
+/// The bytes of all files below `dir`; what cannot be read counts as nothing.
+pub fn size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size(&e.path()),
+            // Of a link itself, not of what it leads to
+            _ => e.metadata().map_or(0, |m| m.len()),
+        })
+        .sum()
+}
+
+/// Deletes what is in the cache folder `dir`, except a project of jadx, which has the user's own
+/// names and comments, should one have been saved there. Returns whether nothing else is left.
+pub fn empty(dir: &Path) -> bool {
+    let mut all = true;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            all &= empty(&p);
+            // Stays while something is in it
+            let _ = std::fs::remove_dir(p);
+        } else if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jadx")) {
+            all &= std::fs::remove_file(p).is_ok();
+        }
+    }
+    all
+}
+
 pub fn open_jadx(jadx: &Path, apks: &[PathBuf]) -> io::Result<()> {
     // jadx may outlive this program: working in our folder, it would keep that from being deleted.
     // Only a .bat would show a console.
     let dir = jadx.parent().unwrap_or(jadx);
     // What it leaves goes into our folder, to be deleted with it
-    let cache = settings::dir().join("jadx-cache");
+    let cache = jadx_cache();
     std::fs::create_dir_all(&cache)?;
     let mut c = Command::new(jadx);
     os::set_temp(&mut c, &cache);
@@ -208,6 +244,28 @@ mod tests {
             assert!(data_command(&Access { user: 0, how: Some(How::Su) }, bad).is_err(), "{bad}");
             assert!(app_command(&format!("/data/{bad};/base.apk")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn emptying_the_cache_keeps_what_the_user_made() {
+        let w = export::work_folder().unwrap();
+        let (dir, outside) = (w.path().join("cache"), w.path().join("outside"));
+        for (f, n) in [("cache/projects/a/code/1", 1000), ("cache/projects/a/usage", 24), ("cache/tmp/x.dll", 6), ("cache/projects/b/mine.jadx", 7), ("outside/keep", 3)] {
+            let f = w.path().join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, vec![0; n]).unwrap();
+        }
+        assert_eq!(size(&dir), 1037);
+        // What a link leads to is not ours
+        let linked = os::link_dir(&dir, "link", if cfg!(windows) { r"..\outside" } else { "../outside" }).is_ok();
+        empty(&dir);
+        assert!(outside.join("keep").is_file());
+        if linked {
+            let _ = os::unlink_dir(&dir.join("link"));
+        }
+        assert!(empty(&dir));
+        assert_eq!((size(&dir), dir.join("projects/a").exists(), dir.join("projects/b/mine.jadx").is_file()), (7, false, true));
+        assert!(empty(&w.path().join("none")) && size(&w.path().join("none")) == 0);
     }
 
     #[test]

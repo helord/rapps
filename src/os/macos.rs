@@ -3,6 +3,7 @@
 use crate::work::bad_name;
 use std::ffi::{CString, OsStr};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,23 @@ pub const MONO_FONTS: &[&str] = &["Menlo.ttc", "Monaco.ttf"];
 
 pub fn fonts() -> PathBuf {
     PathBuf::from("/System/Library/Fonts")
+}
+
+/// A font of the system, for as long as this program runs. Not read into memory, of which all of them
+/// would take 62 MB: the pages that are used come from the file.
+pub fn font(file: &Path) -> Option<egui::FontData> {
+    let f = std::fs::File::open(file).ok()?;
+    let len = usize::try_from(f.metadata().ok()?.len()).ok().filter(|n| *n > 0)?;
+    // SAFETY: a new mapping of an open file with this length, checked below and never unmapped. The
+    // files in /System cannot be changed while macOS runs.
+    let data = unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0);
+        if p == libc::MAP_FAILED {
+            return std::fs::read(file).ok().map(egui::FontData::from_owned);
+        }
+        std::slice::from_raw_parts(p.cast::<u8>(), len)
+    };
+    Some(egui::FontData::from_static(data))
 }
 
 pub fn refresh_pressed(i: &egui::InputState) -> bool {
@@ -138,6 +156,16 @@ fn program_of(pid: i32) -> Option<PathBuf> {
     (n > 0).then(|| PathBuf::from(OsStr::from_bytes(&buf[..n as usize])))
 }
 
+/// Whether this process may be this program, running once more. Also when that cannot be found out.
+pub fn may_be_us(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    match program_of(pid) {
+        Some(p) => super::named_like_us(&p),
+        // SAFETY: signal 0 only asks whether it is there
+        None => unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
+    }
+}
+
 /// Ends a process if `may` agrees to its program: `ask` asks it to end, and it is killed when it
 /// does not.
 pub fn stop(pid: u32, may: impl Fn(&Path) -> bool, ask: impl FnOnce()) {
@@ -242,6 +270,14 @@ mod tests {
         assert!(console_script(Path::new("/x/adb"), "S\nreboot", "t", "sh").is_err());
         let s = console_script(Path::new("/a b/adb"), "S", "t", "su -c 'cd /; exec sh'").unwrap();
         assert!(s.ends_with(&format!("exec '/a b/adb' -s 'S' shell -t {}\n", quote("su -c 'cd /; exec sh'"))), "{s}");
+    }
+
+    #[test]
+    fn fonts_are_whole() {
+        for f in [LATIN_FONTS, KOREAN_FONTS, MONO_FONTS].map(|all| all.iter().map(|f| fonts().join(f)).find(|f| f.is_file()).unwrap()) {
+            assert!(font(&f).unwrap().font[..] == std::fs::read(&f).unwrap()[..], "{}", f.display());
+        }
+        assert!(font(Path::new("/System/Library/Fonts/none")).is_none());
     }
 
     #[test]

@@ -161,8 +161,11 @@ pub fn may_be_us(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     match program_of(pid) {
         Some(p) => super::named_like_us(&p),
-        // SAFETY: signal 0 only asks whether it is there
-        None => unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
+        None => {
+            // SAFETY: signal 0 only asks whether it is there
+            let there = unsafe { libc::kill(pid, 0) };
+            there == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        }
     }
 }
 
@@ -275,7 +278,8 @@ mod tests {
     #[test]
     fn fonts_are_whole() {
         for f in [LATIN_FONTS, KOREAN_FONTS, MONO_FONTS].map(|all| all.iter().map(|f| fonts().join(f)).find(|f| f.is_file()).unwrap()) {
-            assert!(font(&f).unwrap().font[..] == std::fs::read(&f).unwrap()[..], "{}", f.display());
+            let data = font(&f).unwrap();
+            assert!((*data.font).as_ref() == std::fs::read(&f).unwrap().as_slice(), "{}", f.display());
         }
         assert!(font(Path::new("/System/Library/Fonts/none")).is_none());
     }

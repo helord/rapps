@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! <root>\<package>-<version>\
-//!   original\       the APK files as they were on the phone
+//!   original\       the APK files as they were on the phone, or as they were given
 //!   merged.apk      the parts as one APK (split apps only)
 //!   src\            smali, resources and manifest: this is what gets edited and compiled
 //!   <folder>-mod.apk  the compiled and signed result
@@ -10,10 +10,29 @@
 //! ```
 
 use crate::export::{self, Request};
+use crate::file::{self, Apks};
 use crate::{adb, case, os, parts, settings, sign};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// Where an app's APKs come from.
+pub enum Source {
+    Phone(Request),
+    Files(Arc<Apks>),
+}
+
+/// Where a project came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    /// Given as files, not taken from a phone
+    pub files: bool,
+    /// See [`file::mark_files`]
+    pub mark: String,
+    /// Signed by rapps already, so it was not the original
+    pub ours: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
@@ -26,6 +45,8 @@ pub struct Project {
     pub made: String,
     /// Compiled at least once
     pub built: bool,
+    /// `None` for those of older versions, which did not note it
+    pub origin: Option<Origin>,
 }
 
 pub fn default_root() -> PathBuf {
@@ -42,8 +63,8 @@ fn apks(dir: &Path) -> Vec<PathBuf> {
 }
 
 impl Project {
-    fn new(dir: PathBuf, stem: String, resources: bool) -> Self {
-        let mut p = Project { made: os::changed(&dir.join("project.txt")), dir, stem, resources, built: false };
+    fn new(dir: PathBuf, stem: String, resources: bool, origin: Option<Origin>) -> Self {
+        let mut p = Project { made: os::changed(&dir.join("project.txt")), dir, stem, resources, built: false, origin };
         p.built = p.output().is_file();
         p
     }
@@ -84,7 +105,11 @@ impl Project {
             return None;
         }
         let (stem, mode) = (l.next()?.to_string(), l.next()?);
-        Some(Project::new(dir, stem, mode == "xml"))
+        let origin = match (l.next(), l.next()) {
+            (Some(from @ ("file" | "phone")), Some(mark)) if !mark.is_empty() => Some(Origin { files: from == "file", mark: mark.to_string(), ours: l.next() == Some("rapps") }),
+            _ => None,
+        };
+        Some(Project::new(dir, stem, mode == "xml", origin))
     }
 }
 
@@ -96,17 +121,32 @@ pub fn list(root: &Path, package: &str) -> Vec<Project> {
     v
 }
 
-/// Copies the app from the phone and decompiles it into a new folder; an existing one is never
+/// Copies the app's APKs and decompiles them into a new folder; an existing one is never
 /// touched. Nothing is left behind when it fails or is cancelled.
-pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Project> {
+pub fn create(from: &Source, root: &Path, resources: bool, cancel: &AtomicBool, step: &dyn Fn(String)) -> io::Result<Project> {
     let java = java()?;
-    step("APK 위치 확인 중".to_string());
-    let remote = adb::apk_paths(&r.serial, &r.package)?;
+    let (package, version, remote) = match from {
+        Source::Phone(r) => {
+            step("APK 위치 확인 중".to_string());
+            (&r.package, &r.version, adb::apk_paths(&r.serial, &r.package)?)
+        }
+        Source::Files(a) => (&a.app.package, &a.app.version_code, Vec::new()),
+    };
+    let stem = export::stem(package, version.as_deref());
     std::fs::create_dir_all(root)?;
-    let folder = export::new_folder(root, &r.stem())?;
+    let folder = export::new_folder(root, &stem)?;
     let dir = folder.path();
     std::fs::create_dir(dir.join("original"))?;
-    let files = export::pull_all(r, &remote, &dir.join("original"), cancel, step)?;
+    let original = dir.join("original");
+    let (files, origin) = match from {
+        Source::Phone(r) => {
+            let files = export::pull_all(r, &remote, &original, cancel, step)?;
+            let ours = std::fs::File::open(&files[0]).and_then(|mut f| sign::by_rapps(&mut f)).unwrap_or(false);
+            let origin = Origin { files: false, mark: file::mark_files(&files, cancel)?, ours };
+            (files, origin)
+        }
+        Source::Files(a) => (a.copy_to(&original, cancel, step)?, Origin { files: true, mark: a.mark.clone(), ours: a.ours }),
+    };
     let whole = if files.len() > 1 {
         step(format!("APK {}개 합치는 중", files.len()));
         export::apkeditor(&java, dir, &["m", "-clean-meta", "-i", "original", "-o", "merged.apk"], cancel, "APK를 합치지 못했습니다.")?;
@@ -119,8 +159,8 @@ pub fn create(r: &Request, root: &Path, resources: bool, cancel: &AtomicBool, st
     parts::decompile(&java, dir, &whole, mode, parts::jobs(), cancel)?;
     export::check(cancel)?;
     case::separate(&dir.join(&whole), &dir.join("src"))?;
-    std::fs::write(dir.join("project.txt"), format!("{}\n{}\n{mode}\n", r.package, r.stem()))?;
-    Ok(Project::new(folder.keep(), r.stem(), resources))
+    std::fs::write(dir.join("project.txt"), format!("{package}\n{stem}\n{mode}\n{}\n{}\n{}\n", if origin.files { "file" } else { "phone" }, origin.mark, if origin.ours { "rapps" } else { "" }))?;
+    Ok(Project::new(folder.keep(), stem, resources, Some(origin)))
 }
 
 /// Compiles `src` and signs the result with the key in `keys`.
@@ -173,7 +213,7 @@ mod tests {
             std::fs::create_dir_all(dir.join("original")).unwrap();
             std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/case.apk"), dir.join("original/base.apk")).unwrap();
             export::apkeditor(&java, &dir, &["d", "-t", mode, "-i", "original/base.apk", "-o", "src"], &go, "").unwrap();
-            Project::new(dir, "x".into(), mode == "xml")
+            Project::new(dir, "x".into(), mode == "xml", None)
         };
         let keys = w.path().join("keys");
         // As left by a version that did not separate the files
@@ -201,10 +241,83 @@ mod tests {
         build(&raw, &keys, &go, &|_| {}).unwrap();
     }
 
+    /// The whole way of an app given as a file, with the real APKEditor.
+    #[test]
+    fn from_a_file_to_a_new_apk() {
+        if export::find_java().is_none() {
+            assert!(std::env::var_os("CI").is_none(), "no Java");
+            return;
+        }
+        let (w, go) = (export::work_folder().unwrap(), AtomicBool::new(false));
+        let given = w.path().join("given.apk");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/icon.apk"), &given).unwrap();
+        let before = std::fs::read(&given).unwrap();
+        let open = |p: &Path| Arc::new(file::tests::sample(vec![p.to_path_buf()]).unwrap());
+        let root = w.path().join("work");
+        let first = open(&given);
+        let p = create(&Source::Files(first.clone()), &root, true, &go, &|_| {}).unwrap();
+        assert_eq!(list(&root, &first.app.package), [p.clone()]);
+        assert_eq!(p.origin, Some(Origin { files: true, mark: first.mark.clone(), ours: false }));
+        assert_eq!(std::fs::read(p.whole().unwrap()).unwrap(), before);
+        let built = build(&p, &w.path().join("keys"), &go, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(&given).unwrap(), before, "the user's file is not touched");
+        // The result can be given in turn, and is known as changed
+        let second = open(&built);
+        assert!(second.ours && second.app.package == first.app.package && second.app.version_code == first.app.version_code);
+        assert_eq!(second.art.label, first.art.label);
+        // Nothing is left of one that failed
+        let count = || std::fs::read_dir(&root).unwrap().count();
+        std::fs::write(&given, b"changed").unwrap();
+        assert!(create(&Source::Files(first), &root, true, &go, &|_| {}).is_err());
+        assert_eq!(count(), 1);
+    }
+
+    /// Every file below `dir`, with its content.
+    fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let (mut all, mut open) = (std::collections::BTreeMap::new(), vec![dir.to_path_buf()]);
+        while let Some(d) = open.pop() {
+            for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() { open.push(p) } else { drop(all.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap())) }
+            }
+        }
+        all
+    }
+
+    /// An installed app gives the same when its APKs are given as files, which is only read here:
+    /// RAPPS_SERIAL and RAPPS_PACKAGE (several with commas)
+    #[test]
+    #[ignore = "needs a phone"]
+    fn the_same_from_the_phone_and_from_files() {
+        let v = |k: &str| std::env::var(k).expect(k);
+        let (serial, go) = (v("RAPPS_SERIAL"), AtomicBool::new(false));
+        let apps = adb::list_apps(&serial).unwrap();
+        for package in v("RAPPS_PACKAGE").split(',') {
+            let w = export::work_folder().unwrap();
+            let app = apps.iter().find(|a| a.package == package).unwrap();
+            let r = Request { kind: export::Kind::Original, serial: serial.clone(), package: package.to_string(), version: app.version_code.clone() };
+            for resources in [true, false] {
+                let a = create(&Source::Phone(r.clone()), &w.path().join("phone"), resources, &go, &|_| {}).unwrap();
+                let given: Vec<PathBuf> = apks(&a.dir.join("original"));
+                let files = file::tests::sample(given).unwrap();
+                assert_eq!((&files.app.package, &files.app.version_code), (&app.package, &app.version_code));
+                assert_eq!(files.mark, file::mark_on_phone(&serial, package).unwrap());
+                assert_eq!(files.ours, crate::art::signed_by_rapps(&serial, &app.path).unwrap());
+                let (n, name) = (files.parts.len(), files.art.label.clone());
+                let b = create(&Source::Files(Arc::new(files)), &w.path().join("file"), resources, &go, &|_| {}).unwrap();
+                assert_eq!((&a.stem, a.origin.as_ref().map(|o| (&o.mark, o.ours))), (&b.stem, b.origin.as_ref().map(|o| (&o.mark, o.ours))));
+                let (x, y) = (tree(&a.src()), tree(&b.src()));
+                assert_eq!(x.keys().collect::<Vec<_>>(), y.keys().collect::<Vec<_>>());
+                let other: Vec<_> = x.keys().filter(|k| x[*k] != y[*k]).collect();
+                println!("{package} {name:?}, {n} APKs, resources {resources}: {} files, {} different {:?}", x.len(), other.len(), other.iter().take(5).collect::<Vec<_>>());
+                assert!(other.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn lists_only_complete_projects_of_the_app() {
         let w = export::work_folder().unwrap();
-        for (name, text) in [("a", Some("com.x\ncom.x-1\nxml\n")), ("b", Some("com.x\ncom.x-1\nraw\n")), ("c", Some("com.y\ncom.y-1\nraw\n")), ("d", None), ("e", Some("com.x\n"))] {
+        for (name, text) in [("a", Some("com.x\ncom.x-1\nxml\n")), ("b", Some("com.x\ncom.x-1\nraw\n")), ("c", Some("com.y\ncom.y-1\nraw\n")), ("d", None), ("e", Some("com.x\n")), ("f", Some("com.z\ncom.z-1\nxml\nfile\nabc\nrapps\n"))] {
             let d = w.path().join(name);
             std::fs::create_dir(&d).unwrap();
             if let Some(t) = text {
@@ -217,6 +330,8 @@ mod tests {
         assert!(v[0].output().ends_with("b/b-mod.apk"));
         assert!(v[0].made.len() == 16 && v[0].made.starts_with("20"), "{}", v[0].made);
         assert!(!v[0].built);
+        assert_eq!(v[0].origin, None, "made by an older version");
+        assert_eq!(list(w.path(), "com.z")[0].origin, Some(Origin { files: true, mark: "abc".into(), ours: true }));
         std::fs::write(v[0].output(), "").unwrap();
         assert!(list(w.path(), "com.x")[0].built);
         assert!(list(&w.path().join("missing"), "com.x").is_empty());

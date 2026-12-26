@@ -292,6 +292,10 @@ impl Table {
     }
 }
 
+/// Numbers the system knows the version attributes by. Their values are kept as text: a float cannot
+/// hold all of them.
+const VERSION: [u32; 2] = [0x0101_021B, 0x0101_0576];
+
 #[derive(Debug, Default)]
 pub struct Node {
     pub name: String,
@@ -306,6 +310,8 @@ impl Node {
         let known = match name {
             "label" => 0x0101_0001,
             "icon" => 0x0101_0002,
+            "versionCode" => VERSION[0],
+            "versionCodeMajor" => VERSION[1],
             "drawable" => 0x0101_0199,
             _ => u32::MAX,
         };
@@ -347,9 +353,11 @@ pub fn xml(b: &[u8]) -> Option<Node> {
                 for i in 0..count as usize {
                     let a = head + start + i * size;
                     let name = u32_at(c, a + 4)?;
-                    let v = value(u8_at(c, a + 15)?, u32_at(c, a + 16)?, |i| text.get(i));
+                    let (id, kind, data) = (u32_at(ids, name as usize * 4).unwrap_or(0), u8_at(c, a + 15)?, u32_at(c, a + 16)?);
+                    let whole = VERSION.contains(&id) && matches!(kind, 0x10 | 0x11);
+                    let v = if whole { Some(Value::Text(data.to_string())) } else { value(kind, data, |i| text.get(i)) };
                     if let Some(v) = v {
-                        n.attrs.push((u32_at(ids, name as usize * 4).unwrap_or(0), text.get(name).unwrap_or_default(), v));
+                        n.attrs.push((id, text.get(name).unwrap_or_default(), v));
                     }
                 }
                 // Deeper than any real one: refuse rather than overflow the stack later

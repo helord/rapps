@@ -121,7 +121,7 @@ pub fn is_jadx(p: &Path) -> bool {
     os::is_jadx(&p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default())
 }
 
-pub fn open_jadx(jadx: &Path, apk: &Path) -> io::Result<()> {
+pub fn open_jadx(jadx: &Path, apks: &[PathBuf]) -> io::Result<()> {
     // jadx may outlive this program: working in our folder, it would keep that from being deleted.
     // Only a .bat would show a console.
     let dir = jadx.parent().unwrap_or(jadx);
@@ -131,7 +131,7 @@ pub fn open_jadx(jadx: &Path, apk: &Path) -> io::Result<()> {
     let mut c = Command::new(jadx);
     os::set_temp(&mut c, &cache);
     os::jadx_java(&mut c);
-    os::no_window(&mut c).arg(apk).current_dir(dir).env("JADX_CACHE_DIR", &cache).spawn()?;
+    os::no_window(&mut c).args(apks).current_dir(dir).env("JADX_CACHE_DIR", &cache).spawn()?;
     Ok(())
 }
 
@@ -243,7 +243,7 @@ mod tests {
         let edit = std::env::var("RAPPS_EDIT").ok();
         let mut built = Vec::new();
         for resources in [true, false] {
-            let p = project::create(&r, &out.join("projects"), resources, &go, &|_| {}).unwrap();
+            let p = project::create(&project::Source::Phone(r.clone()), &out.join("projects"), resources, &go, &|_| {}).unwrap();
             assert_eq!(project::list(&out.join("projects"), &package)[0], p);
             assert!(p.whole().unwrap().is_file());
             if let Some((old, new)) = edit.as_ref().and_then(|e| e.split_once('=')) {

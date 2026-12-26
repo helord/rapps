@@ -1,12 +1,14 @@
 //! The window: toolbar on top, phones on the left, the app list in the middle, status bar below.
-//! Double-clicking an app puts its workspace in place of the list.
+//! Double-clicking an app puts its workspace in place of the list; so do APK files dropped on the
+//! window, which need no phone.
 
 use crate::adb::{self, App, Device, State};
 use crate::art::{self, Art, Gallery};
 use crate::export::{self, Kind, Request};
+use crate::file::{self, Apks};
 use crate::icons;
 use crate::os;
-use crate::project::{self, Project};
+use crate::project::{self, Project, Source};
 use crate::settings;
 use crate::stage::{Level, Pose, Stage};
 use crate::theme;
@@ -31,6 +33,12 @@ enum Msg {
     Worked(Task, Option<Result<String, String>>),
     /// How to reach the data of app `.1` on phone `.0`
     Access(String, String, Result<Access, String>),
+    /// What is known of the APK of app `.1` on phone `.0`, at `.2`: signed by rapps, and its mark
+    Seen(String, String, String, Option<bool>, Option<String>),
+    /// APK files to open
+    Given(Vec<PathBuf>),
+    /// They were read; `None` when it was cancelled
+    Opened(Option<Result<Apks, String>>),
     /// The place chosen in the settings
     Picked(Pick, PathBuf),
 }
@@ -62,9 +70,15 @@ enum Task {
     Remove,
 }
 
-/// The app whose workspace is open, on the selected phone.
+/// The app whose workspace is open: one on the selected phone, or one given as files, for which the
+/// phone is only where it gets installed.
 struct Work {
     app: App,
+    files: Option<Arc<Apks>>,
+    /// Signed by rapps, so not the original; `None` = not known (yet)
+    ours: Option<bool>,
+    /// Tells its APKs from others of the same version
+    mark: Option<String>,
     /// `None` while the phone is being asked
     access: Option<Result<Access, String>>,
     /// Not on the phone any more; the workspace stays, to install it again
@@ -80,10 +94,14 @@ struct Work {
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
     Remove,
-    /// This version is decompiled already: use that, or make another?
-    Again(Project),
-    /// Another signature is installed: remove the app and install this APK?
-    Replace(PathBuf),
+    /// This version is decompiled already: use that, or make another? `.1`: certainly the same APK
+    Again(Project, bool),
+    /// Not the original: decompile it all the same, with or without resources?
+    Changed(bool),
+    /// Another signature is installed: remove that app and install these APKs?
+    Replace(App, Vec<PathBuf>),
+    /// The file is installed: go on with this app on the phone?
+    Go(App),
 }
 
 /// What was clicked in the workspace.
@@ -100,6 +118,18 @@ enum Act {
     Export(Kind),
     DataConsole,
     AppConsole,
+    /// Without decompiling
+    Jadx,
+    /// From a file to the same app on the phone
+    ToPhone,
+}
+
+/// What a job was started for. The workspace or the phone may be another one when it ends.
+#[derive(Clone, PartialEq)]
+struct For {
+    serial: Option<String>,
+    package: String,
+    files: bool,
 }
 
 struct Job {
@@ -107,6 +137,7 @@ struct Job {
     cancel: Arc<AtomicBool>,
     /// Stopping it halfway would leave the phone without the app
     finish: bool,
+    of: Option<For>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,6 +186,12 @@ pub struct Rapps {
     work: Option<Work>,
     /// Phone to install on, once the window is at hand for the file dialog
     install_on: Option<String>,
+    /// Ask for APK files to open, once the window is at hand
+    choose_files: bool,
+    /// A file was installed for this; asks whether to go to the app once the phone lists it
+    go: Option<For>,
+    /// Files dropped so far: they arrive one by one
+    dropped: Vec<PathBuf>,
     /// jadx-gui chosen by the user; `None` = search for it
     jadx: Option<PathBuf>,
     setup: Option<Setup>,
@@ -257,6 +294,9 @@ impl Rapps {
             title: "",
             work: None,
             install_on: None,
+            choose_files: false,
+            go: None,
+            dropped: Vec::new(),
             jadx: file.as_deref().and_then(|f| settings::load_path(&f.with_file_name("jadx.txt"))),
             projects: file.as_deref().and_then(|f| settings::load_path(&f.with_file_name("projects.txt"))),
             setup: None,
@@ -285,7 +325,12 @@ impl Rapps {
         self.apps.clear();
         self.apps_error = None;
         self.row = None;
-        self.work = None;
+        self.go = None;
+        // An app given as files stays, whatever happens to the phone
+        self.work = self.work.take().filter(|w| w.files.is_some());
+        if let Some(w) = &mut self.work {
+            w.ask = w.ask.take().filter(|a| !matches!(a, Ask::Replace(..) | Ask::Go(_)));
+        }
         self.note.clear();
     }
 
@@ -354,21 +399,32 @@ impl Rapps {
                     self.result = r;
                 }
                 Msg::Worked(task, r) => {
-                    self.job = None;
+                    let of = self.job.take().and_then(|j| j.of);
+                    let now = self.now();
+                    let here = of.as_ref().is_none_or(|o| now.as_ref().is_some_and(|n| (&n.package, n.files) == (&o.package, o.files)));
                     if !matches!(task, Task::Decompile | Task::Build) && self.ready() {
                         self.load();
                     }
-                    self.refresh_projects(task == Task::Decompile && matches!(r, Some(Ok(_))));
-                    let project = self.work.as_ref().and_then(|w| w.projects.get(w.current)).map(|p| p.output());
+                    self.go = now.clone().filter(|n| n.files && of.as_ref() == Some(n) && task == Task::Install && matches!(r, Some(Ok(_))));
+                    let new = here && task == Task::Decompile && matches!(r, Some(Ok(_)));
+                    self.refresh_projects(new);
+                    if let Some(w) = self.work.as_mut().filter(|w| new && w.files.is_none()) {
+                        w.mark = w.projects.first().and_then(|p| p.origin.as_ref()).map(|o| o.mark.clone());
+                    }
+                    let project = self.work.as_ref().filter(|_| here).and_then(|w| w.projects.get(w.current)).map(|p| p.output());
+                    let replace = match &r {
+                        Some(Err(e)) if (of.is_none() || of == now) && work::other_signature(e) => self.replacing(task, project.clone()),
+                        _ => None,
+                    };
                     match (r, project) {
                         (Some(Ok(note)), Some(path)) if task == Task::Build => {
                             self.title = "컴파일 완료";
                             self.result = Some(Ok(export::Done { path, note }));
                         }
                         (Some(Ok(note)), _) => self.note = note,
-                        (Some(Err(e)), Some(apk)) if task == Task::BuildInstall && work::other_signature(&e) && self.work.as_ref().is_some_and(|w| !w.app.system) => {
+                        (Some(Err(_)), _) if replace.is_some() => {
                             if let Some(w) = &mut self.work {
-                                w.ask = Some(Ask::Replace(apk));
+                                w.ask = replace;
                             }
                         }
                         (Some(Err(e)), _) => {
@@ -385,9 +441,34 @@ impl Rapps {
                 }
                 Msg::Access(serial, package, a) => {
                     if let Some(w) = &mut self.work {
-                        if self.selected.as_ref() == Some(&serial) && w.app.package == package {
+                        if self.selected.as_ref() == Some(&serial) && w.app.package == package && w.files.is_none() {
                             w.access = Some(a);
                         }
+                    }
+                }
+                Msg::Seen(serial, package, path, ours, mark) => {
+                    if let Some(w) = self.work.as_mut().filter(|w| w.files.is_none() && w.app.package == package && w.app.path == path) {
+                        if self.selected.as_ref() == Some(&serial) {
+                            w.ours = ours.or(w.ours);
+                            w.mark = mark.or(w.mark.take());
+                        }
+                    }
+                }
+                Msg::Given(files) => self.open_files(files),
+                Msg::Opened(r) => {
+                    self.job = None;
+                    match r {
+                        Some(Ok(a)) => {
+                            self.note = a.note.clone();
+                            let a = Arc::new(a);
+                            self.work = Some(Work { app: a.app.clone(), ours: Some(a.ours), mark: Some(a.mark.clone()), files: Some(a), access: None, gone: false, projects: Vec::new(), current: 0, ask: None });
+                            self.refresh_projects(false);
+                        }
+                        Some(Err(e)) => {
+                            self.title = "APK를 열지 못했습니다";
+                            self.result = Some(Err(e));
+                        }
+                        None => {}
                     }
                 }
                 Msg::Picked(Pick::Projects, p) => self.set_place(Pick::Projects, Some(p)),
@@ -407,12 +488,18 @@ impl Rapps {
                         Ok(a) => {
                             self.apps = a;
                             self.fit = None;
+                            if self.go.take().is_some_and(|g| Some(g) == self.now()) && self.job.is_none() && !self.asking() {
+                                let app = self.work.as_ref().and_then(|w| self.on_phone(&w.app.package)).cloned();
+                                if let Some(w) = &mut self.work {
+                                    w.ask = app.map(Ask::Go);
+                                }
+                            }
                             if let (Some(g), Some(serial)) = (&self.gallery, &self.selected) {
                                 // Those are what people look for; the others follow as they are seen
                                 g.expect(serial, self.apps.iter().filter(|a| !a.system));
                             }
                             // The app may have been replaced or removed
-                            if let Some(package) = self.work.as_ref().map(|w| w.app.package.clone()) {
+                            if let Some(package) = self.work.as_ref().filter(|w| w.files.is_none()).map(|w| w.app.package.clone()) {
                                 match self.apps.iter().find(|a| a.package == package).cloned() {
                                     Some(a) if self.work.as_ref().is_some_and(|w| w.app == a && !w.gone) => {}
                                     Some(a) => self.open(a),
@@ -428,6 +515,7 @@ impl Rapps {
                         Err(e) => {
                             self.apps.clear();
                             self.apps_error = Some(e);
+                            self.go = None;
                         }
                     }
                 }
@@ -458,7 +546,7 @@ impl Rapps {
     /// Asks where to save, then exports, both away from the UI thread.
     fn export(&mut self, r: Request, dialog: rfd::FileDialog) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { text: "저장할 위치 선택 중".to_string(), cancel: cancel.clone(), finish: false });
+        self.job = Some(Job { text: "저장할 위치 선택 중".to_string(), cancel: cancel.clone(), finish: false, of: None });
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let send = |m| {
@@ -483,19 +571,100 @@ impl Rapps {
         self.row = Some(package.clone());
         // The same app opened again after an install keeps its chosen folder
         let (projects, current) = self.work.take().filter(|w| w.app.package == package).map(|w| (w.projects, w.current)).unwrap_or_default();
-        self.work = Some(Work { app, access: None, gone: false, projects, current, ask: None });
+        let (path, stem) = (app.path.clone(), export::stem(&package, app.version_code.as_deref()));
+        self.work = Some(Work { app, files: None, ours: None, mark: None, access: None, gone: false, projects, current, ask: None });
         self.refresh_projects(false);
+        // Reading all of its APKs takes the phone a while: only when there is something to compare with
+        let compare = self.work.as_ref().is_some_and(|w| w.projects.iter().any(|p| p.stem == stem && p.origin.is_some()));
         std::thread::spawn(move || {
-            let a = work::access(&serial, &package).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Access(serial, package, a));
-            ctx.request_repaint();
+            let send = |m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            send(Msg::Access(serial.clone(), package.clone(), work::access(&serial, &package).map_err(|e| e.to_string())));
+            let seen = |ours, mark| send(Msg::Seen(serial.clone(), package.clone(), path.clone(), ours, mark));
+            seen(art::signed_by_rapps(&serial, &path).ok(), None);
+            if compare {
+                seen(None, file::mark_on_phone(&serial, &package).ok());
+            }
         });
+    }
+
+    /// What a job started now would be for.
+    fn now(&self) -> Option<For> {
+        self.work.as_ref().map(|w| For { serial: self.selected.clone(), package: w.app.package.clone(), files: w.files.is_some() })
+    }
+
+    /// Reads APK files away from the UI thread, then opens their workspace.
+    fn open_files(&mut self, given: Vec<PathBuf>) {
+        if self.job.is_some() || self.asking() {
+            self.note = "하던 작업을 마친 뒤 다시 놓아 주세요.".to_string();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job { text: "APK 확인하는 중".to_string(), cancel: cancel.clone(), finish: false, of: None });
+        self.note.clear();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let send = |m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            // A damaged file must not leave the window waiting
+            let read = std::panic::AssertUnwindSafe(|| file::open(given, &ctx, &cancel, &|s| send(Msg::Step(s))));
+            let r = std::panic::catch_unwind(read).unwrap_or_else(|_| Err(std::io::Error::other("APK가 손상되어 읽을 수 없습니다.")));
+            send(Msg::Opened(if cancel.load(Ordering::Relaxed) { None } else { Some(r.map_err(|e| e.to_string())) }));
+        });
+    }
+
+    /// A window that waits for an answer is open.
+    fn asking(&self) -> bool {
+        self.result.is_some() || self.setup.is_some() || self.work.as_ref().is_some_and(|w| w.ask.is_some())
+    }
+
+    /// Takes files dropped on the window, and says so while they are held over it.
+    fn drops(&mut self, ui: &Ui) {
+        let (new, over) = self.ctx.input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(), !i.raw.hovered_files.is_empty()));
+        if !new.is_empty() {
+            self.dropped.extend(new);
+            // More of them may follow
+            self.ctx.request_repaint();
+        } else if !self.dropped.is_empty() {
+            let files = std::mem::take(&mut self.dropped);
+            self.open_files(files);
+        }
+        if over {
+            let t = theme::tokens(self.dark);
+            let (r, p) = (ui.ctx().content_rect(), self.ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop"))));
+            p.rect_filled(r, 0.0, t.canvas.gamma_multiply(0.88));
+            p.rect_stroke(r.shrink(14.0), 14, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+            let text = if self.job.is_some() || self.asking() { "하던 작업을 마친 뒤 놓아 주세요" } else { "놓으면 작업창에서 엽니다" };
+            p.text(r.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, text, theme::medium(20.0), t.text);
+            p.text(r.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "APK, 나뉜 APK 여러 개, .apks, .xapk, .apkm", ui_font(), t.text_weak);
+        }
+    }
+
+    /// The question to ask when a task could not install over an app with another signature.
+    fn replacing(&self, task: Task, built: Option<PathBuf>) -> Option<Ask> {
+        let w = self.work.as_ref()?;
+        // The one on the phone gets removed: what a file says about its app does not count
+        let app = if w.files.is_some() { self.on_phone(&w.app.package)?.clone() } else { w.app.clone() };
+        let apks = match (task, &w.files) {
+            (Task::BuildInstall, _) => vec![built?],
+            (Task::Install, Some(f)) => f.parts.clone(),
+            _ => return None,
+        };
+        (!app.system).then_some(Ask::Replace(app, apks))
+    }
+
+    fn on_phone(&self, package: &str) -> Option<&App> {
+        self.apps.iter().find(|a| a.package == package)
     }
 
     /// Runs a task away from the UI thread. `f` returns `None` when no file was chosen.
     fn run_task(&mut self, task: Task, text: &str, f: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> std::io::Result<Option<String>> + Send + 'static) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone(), finish: task == Task::BuildInstall && text == REPLACING });
+        self.job = Some(Job { text: text.to_string(), cancel: cancel.clone(), finish: text == REPLACING, of: self.now() });
         self.note.clear();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -557,43 +726,65 @@ impl Rapps {
     /// Decompiles into a new folder, then opens jadx, or that folder when made without resources.
     fn decompile(&mut self, resources: bool) {
         let jadx = if resources { self.need_jadx() } else { None };
-        let (Some(w), Some(serial)) = (&self.work, self.selected.clone()) else { return };
+        let Some(w) = &self.work else { return };
         if resources && jadx.is_none() {
             return;
         }
-        let r = Request { kind: Kind::Original, serial, package: w.app.package.clone(), version: w.app.version_code.clone() };
+        let from = match (&w.files, self.selected.clone()) {
+            (Some(f), _) => Source::Files(f.clone()),
+            (None, Some(serial)) => Source::Phone(Request { kind: Kind::Original, serial, package: w.app.package.clone(), version: w.app.version_code.clone() }),
+            _ => return,
+        };
         let root = self.root();
         self.run_task(Task::Decompile, "디컴파일 준비 중", move |cancel, step| {
-            let p = project::create(&r, &root, resources, cancel, step)?;
+            let p = project::create(&from, &root, resources, cancel, step)?;
             show_project(&p, jadx.as_deref())?;
             // It can still be read, and jadx shows the whole app
             if p.incomplete().is_some() {
                 return Ok(Some("디컴파일했습니다. 이 앱은 '디컴파일 (-r)'로 만든 폴더로만 다시 컴파일할 수 있습니다.".to_string()));
             }
-            Ok(Some(format!("디컴파일했습니다: {}", p.dir.display())))
+            let from = if p.origin.as_ref().is_some_and(|o| o.ours) { "rapps로 서명된(원본이 아닌) 앱을 디컴파일했습니다" } else { "디컴파일했습니다" };
+            Ok(Some(format!("{from}: {}", p.dir.display())))
         });
     }
 
     fn build(&mut self, install: bool) {
-        let (Some(w), Some(serial)) = (&self.work, self.selected.clone()) else { return };
-        let Some(p) = w.projects.get(w.current).cloned() else { return };
+        let Some(p) = self.work.as_ref().and_then(|w| w.projects.get(w.current)).cloned() else { return };
+        let serial = self.selected.clone().filter(|_| install);
+        if install && serial.is_none() {
+            return;
+        }
         let keys = settings::dir();
         self.run_task(if install { Task::BuildInstall } else { Task::Build }, "컴파일 준비 중", move |cancel, step| {
             let apk = project::build(&p, &keys, cancel, step)?;
-            if install { work::install(&serial, &[apk], cancel, step).map(|_| Some("컴파일해서 설치했습니다.".to_string())) } else { Ok(Some("수정한 폴더를 APK로 묶고 서명했습니다.".to_string())) }
+            if let Some(serial) = serial { work::install(&serial, &[apk], cancel, step).map(|_| Some("컴파일해서 설치했습니다.".to_string())) } else { Ok(Some("수정한 폴더를 APK로 묶고 서명했습니다.".to_string())) }
         });
     }
 
     fn act(&mut self, act: Act) {
-        let (Some(w), Some(serial)) = (&mut self.work, self.selected.clone()) else { return };
+        let Some(w) = &mut self.work else { return };
         let app = w.app.clone();
-        let command = match act {
+        // What needs no phone
+        match act {
             Act::Decompile | Act::DecompileCode => {
-                let r = Request { kind: Kind::Original, serial, package: app.package, version: app.version_code };
                 let resources = act == Act::Decompile;
-                match w.projects.iter().find(|p| p.resources == resources && p.stem == r.stem()) {
-                    Some(p) => w.ask = Some(Ask::Again(p.clone())),
+                let stem = export::stem(&app.package, app.version_code.as_deref());
+                let known = |p: &Project| Some(p.origin.as_ref()?.mark == *w.mark.as_ref()?);
+                let mut same = w.projects.iter().filter(|p| p.resources == resources && p.stem == stem);
+                let found = same.clone().find(|p| known(p) == Some(true)).map(|p| (p, true)).or_else(|| same.find(|p| known(p).is_none()).map(|p| (p, false)));
+                match found {
+                    Some((p, sure)) => w.ask = Some(Ask::Again(p.clone(), sure)),
+                    None if w.files.is_none() && w.ours == Some(true) => w.ask = Some(Ask::Changed(resources)),
                     None => self.decompile(resources),
+                }
+                return;
+            }
+            Act::Jadx => {
+                let Some(files) = w.files.clone() else { return };
+                let Some(jadx) = self.need_jadx() else { return };
+                if let Err(e) = work::open_jadx(&jadx, &files.given) {
+                    self.title = "열지 못했습니다";
+                    self.result = Some(Err(e.to_string()));
                 }
                 return;
             }
@@ -604,8 +795,21 @@ impl Rapps {
                 return;
             }
             Act::Build | Act::BuildInstall => return self.build(act == Act::BuildInstall),
+            Act::ToPhone => {
+                if let Some(a) = self.on_phone(&app.package).cloned() {
+                    self.open(a);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(serial) = self.selected.clone() else { return };
+        let command = match act {
             Act::Install => {
-                self.install_on = Some(serial);
+                match w.files.clone() {
+                    Some(f) => self.run_task(Task::Install, "설치 준비 중", move |cancel, step| work::install(&serial, &f.parts, cancel, step).map(Some)),
+                    None => self.install_on = Some(serial),
+                }
                 return;
             }
             Act::Export(kind) => {
@@ -621,6 +825,7 @@ impl Rapps {
                 _ => return,
             },
             Act::AppConsole => work::app_command(&app.path),
+            _ => return,
         };
         if let Err(e) = command.and_then(|c| work::open_console(&serial, &format!("rapps - {}", app.package), &c)) {
             self.title = "콘솔을 열지 못했습니다";
@@ -653,8 +858,11 @@ impl Rapps {
 
     fn work_page(&mut self, ui: &mut Ui) {
         let t = theme::tokens(self.dark);
-        let (free, ready) = (self.job.is_none() && !self.loading, self.ready());
         let Some(w) = &self.work else { return };
+        let file = w.files.as_deref();
+        let (free, ready) = (self.job.is_none() && (file.is_some() || !self.loading), self.ready());
+        // A file can be worked on without a phone
+        let can = file.is_some() || ready;
         let a = &w.app;
         let (data, data_ok) = match &w.access {
             _ if w.gone => (GONE.to_string(), false),
@@ -668,21 +876,28 @@ impl Rapps {
         let remove = if a.system { "현재 사용자에게서만 제거합니다. 시스템 앱이라 APK는 남습니다." } else { "앱과 데이터를 기기에서 삭제합니다." };
         let p = w.projects.get(w.current);
         let first = |text| if p.is_some() { text } else { "먼저 디컴파일하세요." };
+        let no_phone = |text| if ready { text } else { "폰을 연결하면 설치할 수 있습니다." };
         // What it does, its icon and name, more about it, and whether it can be done now
         type Action<'a> = (Act, &'a str, &'a str, &'a str, bool);
         let main: [Action; 2] = [
-            (Act::Decompile, icons::CODE, "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), ready && free && here),
-            (Act::BuildInstall, icons::PHONE, "컴파일 후 설치", first("묶어서 바로 설치합니다."), p.is_some() && ready && free),
+            (Act::Decompile, icons::CODE, "디컴파일", or_gone("모두 풀고 jadx로 엽니다."), can && free && here),
+            (Act::BuildInstall, icons::PHONE, "컴파일 후 설치", first(no_phone("묶어서 바로 설치합니다.")), p.is_some() && ready && free),
         ];
-        let more: [Action; 6] = [
-            (Act::DecompileCode, icons::FILE, "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), ready && free && here),
+        let mut more: Vec<Action> = vec![
+            (Act::DecompileCode, icons::FILE, "디컴파일 (-r)", or_gone("코드만 풀고 폴더를 엽니다."), can && free && here),
             (Act::Build, icons::BUILD, "컴파일", first("APK로 묶고 서명합니다."), p.is_some() && free),
+        ];
+        more.extend::<Vec<Action>>(if file.is_some() { vec![
+            (Act::Install, icons::DOWNLOAD, "APK 설치", no_phone("이 APK를 그대로 설치합니다. 앱 데이터는 유지됩니다."), ready && free),
+            (Act::Jadx, icons::PACKAGE, "jadx로 보기", "디컴파일하지 않고 바로 엽니다.", true),
+        ] } else { vec![
             (Act::Install, icons::DOWNLOAD, "APK 설치", "PC에 있는 APK를 설치합니다. 앱 데이터는 유지됩니다.", ready && free),
             (Act::Export(Kind::Original), icons::EXPORT, "APK 추출", or_gone("원본 또는 합친 APK로 저장합니다."), ready && free && here),
             (Act::DataConsole, icons::CONSOLE, "데이터 폴더 콘솔", data.as_str(), ready && data_ok),
             (Act::AppConsole, icons::CONSOLE, "APK 폴더 콘솔", or_gone(work::app_dir(&a.path)), ready && here),
-        ];
-        let art = self.art(a);
+        ] });
+        let installed = file.and_then(|_| self.on_phone(&a.package)).map(|i| i.version_code.clone().unwrap_or("-".to_string()));
+        let art = file.map(|f| f.art.clone()).or_else(|| self.art(a));
         let short = a.package.rsplit('.').next().unwrap_or(&a.package);
         let label = art.as_ref().and_then(|x| x.label.as_deref()).unwrap_or(short).to_string();
         let art = art.unwrap_or_else(|| self.plain.clone());
@@ -714,7 +929,11 @@ impl Rapps {
             ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                 ui.horizontal(|ui| {
-                    if here {
+                    if let Some(f) = file {
+                        let n = f.parts.len();
+                        theme::badge(ui, &if n == 1 { "APK 파일".to_string() } else { format!("APK 파일 {n}개") }, t.text);
+                        theme::badge(ui, &format!("버전 {}", a.version_code.as_deref().unwrap_or("-")), t.text_weak);
+                    } else if here {
                         let (kind, _) = kind(a, t);
                         theme::badge(ui, kind, t.text);
                         theme::badge(ui, &format!("버전 {}", a.version_code.as_deref().unwrap_or("-")), t.text_weak);
@@ -724,6 +943,9 @@ impl Rapps {
                     } else {
                         ui.label(RichText::new(GONE).color(t.warn));
                     }
+                    if here && w.ours == Some(true) {
+                        theme::badge(ui, "rapps로 서명됨", t.warn);
+                    }
                 });
                 ui.add_space(12.0);
                 let size = if label.chars().count() > 14 || !wide { 31.0 } else { 40.0 };
@@ -732,7 +954,25 @@ impl Rapps {
                 ui.label(name);
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(&a.package).color(t.text_weak)).truncate()).on_hover_text(if here { &a.path } else { GONE });
-                ui.add_space(26.0);
+                if file.is_some() {
+                    ui.add_space(5.0);
+                    let quiet = |text: &str| egui::Label::new(RichText::new(text).size(12.5).color(t.text_weak));
+                    match installed {
+                        Some(version) => {
+                            let text = RichText::new(format!("폰에 설치됨 · 버전 {version}")).size(12.5).color(t.accent);
+                            // A running job is for the file
+                            if ui.add_enabled(free, egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("폰에 있는 앱의 작업창으로 갑니다.").clicked() {
+                                act = Some(Act::ToPhone);
+                            }
+                        }
+                        None if !ready => _ = ui.add(quiet("폰을 연결하면 설치할 수 있습니다.")),
+                        None if self.loading => _ = ui.add(quiet("폰의 앱을 확인하는 중")),
+                        None => _ = ui.add(quiet("폰에 설치되어 있지 않음")),
+                    }
+                    ui.add_space(9.0);
+                } else {
+                    ui.add_space(26.0);
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     for (what, icon, name, about, on) in main {
@@ -746,7 +986,7 @@ impl Rapps {
             let below = egui::Rect::from_min_max(egui::pos2(left, top.bottom() - if wide { 26.0 } else { 0.0 }), egui::pos2(right, f32::INFINITY));
             let below = ui.scope_builder(egui::UiBuilder::new().max_rect(below), |ui| {
                 const GAP: f32 = 8.0;
-                let n = if wide { more.len() } else { 3 };
+                let n = if wide { more.len() } else if file.is_some() { 2 } else { 3 };
                 let width = (ui.available_width() - GAP * (n - 1) as f32) / n as f32;
                 ui.spacing_mut().item_spacing = vec2(GAP, GAP);
                 for line in more.chunks(n) {
@@ -782,7 +1022,8 @@ impl Rapps {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let quiet = |text: &str, color| egui::Button::new(RichText::new(text).color(color)).frame_when_inactive(false).min_size(vec2(56.0, 26.0));
-                        if ui.add_enabled(ready && free && here, quiet("삭제", t.error)).on_hover_text(remove).on_disabled_hover_text(or_gone(remove)).clicked() {
+                        // Removing the app from the phone belongs to the phone's own workspace
+                        if file.is_none() && ui.add_enabled(ready && free && here, quiet("삭제", t.error)).on_hover_text(remove).on_disabled_hover_text(or_gone(remove)).clicked() {
                             act = Some(Act::Remove);
                         }
                         if p.is_some() && ui.add(quiet("폴더 열기", t.text_weak)).on_hover_text("선택한 폴더를 엽니다.").clicked() {
@@ -916,12 +1157,16 @@ impl Rapps {
     fn ask_dialog(&mut self) {
         let Some((w, ask)) = self.work.as_ref().and_then(|w| Some((w, w.ask.clone()?))) else { return };
         let t = theme::tokens(self.dark);
-        let (app, phone) = (w.app.clone(), self.device().map(|d| format!("{} ({})", d.name(), d.serial)).unwrap_or_default());
+        let (app, files, phone) = (w.app.clone(), w.files.clone(), self.device().map(|d| format!("{} ({})", d.name(), d.serial)).unwrap_or_default());
         let (title, detail, text, choices): (_, _, _, &[&str]) = match &ask {
             Ask::Remove if app.system => ("이 앱을 삭제할까요?", phone, "시스템 앱을 현재 사용자에게서 제거합니다. 기기가 제대로 동작하지 않을 수 있습니다.", &["앱 삭제"]),
             Ask::Remove => ("이 앱을 삭제할까요?", phone, "모든 사용자에게서 앱과 데이터가 삭제되며 되돌릴 수 없습니다.", &["앱 삭제"]),
-            Ask::Again(p) => ("이미 디컴파일한 폴더가 있습니다", p.dir.display().to_string(), "새로 디컴파일해도 기존 폴더와 수정한 내용은 그대로 남습니다.", &["기존 폴더 사용", "새로 디컴파일"]),
-            Ask::Replace(_) => ("설치된 앱을 삭제하고 설치할까요?", phone, "설치된 앱과 서명이 달라 덮어쓸 수 없습니다. 삭제하면 모든 사용자의 앱 데이터가 사라지며 되돌릴 수 없습니다.", &["삭제하고 설치"]),
+            Ask::Again(p, true) => ("이미 디컴파일한 폴더가 있습니다", p.dir.display().to_string(), "새로 디컴파일해도 기존 폴더와 수정한 내용은 그대로 남습니다.", &["기존 폴더 사용", "새로 디컴파일"]),
+            Ask::Again(p, false) => ("같은 버전을 디컴파일한 폴더가 있습니다", p.dir.display().to_string(), "내용까지 같은 APK인지는 확인하지 못했습니다. 새로 디컴파일해도 기존 폴더와 수정한 내용은 그대로 남습니다.", &["기존 폴더 사용", "새로 디컴파일"]),
+            Ask::Changed(_) => ("원본이 아닌 앱입니다", phone, "rapps로 서명된 앱입니다. 수정하거나 합쳐서 설치한 것이라 원본과 다릅니다. 원본이 필요하면 받은 APK 파일이나 전에 원본으로 만든 작업 폴더를 쓰세요.", &["그대로 디컴파일"]),
+            Ask::Go(_) => ("설치했습니다", phone, "폰에 설치된 앱의 작업창으로 이동할까요?", &["예"]),
+            Ask::Replace(..) if files.is_some() => ("설치된 앱을 삭제하고 설치할까요?", phone, "설치된 앱과 서명이 달라 덮어쓸 수 없습니다. 삭제하면 모든 사용자의 앱 데이터와 지금 설치된 APK가 사라지며 되돌릴 수 없습니다. 그 APK가 필요하면 먼저 추출해 두세요.", &["삭제하고 설치"]),
+            Ask::Replace(..) => ("설치된 앱을 삭제하고 설치할까요?", phone, "설치된 앱과 서명이 달라 덮어쓸 수 없습니다. 삭제하면 모든 사용자의 앱 데이터가 사라지며 되돌릴 수 없습니다.", &["삭제하고 설치"]),
         };
         let (mut chosen, mut no) = (None, false);
         let frame = Frame::window(&self.ctx.global_style()).inner_margin(Margin::symmetric(22, 18));
@@ -932,7 +1177,7 @@ impl Rapps {
             ui.add(egui::Label::new(&app.package).wrap());
             ui.add(egui::Label::new(RichText::new(detail).color(t.text_weak)).wrap());
             ui.add_space(4.0);
-            let color = if matches!(ask, Ask::Again(_)) { t.text_weak } else { t.warn };
+            let color = if matches!(ask, Ask::Again(..) | Ask::Go(_)) { t.text_weak } else { t.warn };
             ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -941,7 +1186,7 @@ impl Rapps {
                         chosen = Some(i);
                     }
                 }
-                no = ui.button("취소").clicked();
+                no = ui.button(if matches!(ask, Ask::Go(_)) { "아니요" } else { "취소" }).clicked();
             });
         });
         if chosen.is_some() || no || modal.should_close() {
@@ -949,13 +1194,15 @@ impl Rapps {
                 w.ask = None;
             }
         }
-        let (Some(i), Some(serial), None) = (chosen, self.selected.clone(), &self.job) else { return };
+        let (Some(i), None) = (chosen, &self.job) else { return };
+        let serial = self.selected.clone().unwrap_or_default();
         match ask {
+            Ask::Remove | Ask::Replace(..) if serial.is_empty() => {}
             Ask::Remove => self.run_task(Task::Remove, "삭제하는 중", move |cancel, _| {
                 export::check(cancel)?;
                 work::remove(&serial, &app).map(Some)
             }),
-            Ask::Again(p) if i == 0 => {
+            Ask::Again(p, _) if i == 0 => {
                 if let Some(w) = &mut self.work {
                     w.current = w.projects.iter().position(|x| x.dir == p.dir).unwrap_or(w.current);
                 }
@@ -968,12 +1215,14 @@ impl Rapps {
                     self.result = Some(Err(e.to_string()));
                 }
             }
-            Ask::Again(p) => self.decompile(p.resources),
-            Ask::Replace(apk) => self.run_task(Task::BuildInstall, REPLACING, move |cancel, step| {
+            Ask::Again(p, _) => self.decompile(p.resources),
+            Ask::Changed(resources) => self.decompile(resources),
+            Ask::Go(app) => self.open(app),
+            Ask::Replace(app, apks) => self.run_task(if files.as_ref().is_some_and(|f| f.parts == apks) { Task::Install } else { Task::BuildInstall }, REPLACING, move |cancel, step| {
                 export::check(cancel)?;
                 work::remove(&serial, &app)?;
                 // From here on the app is gone: finish even when cancelled
-                work::install(&serial, &[apk], &AtomicBool::new(false), step).map(|_| Some("삭제하고 설치했습니다.".to_string())).map_err(|e| std::io::Error::other(format!("기존 앱은 삭제됐지만 새 APK를 설치하지 못했습니다. 원본은 작업 폴더의 original에 있습니다.\n\n{e}")))
+                work::install(&serial, &apks, &AtomicBool::new(false), step).map(|_| Some("삭제하고 설치했습니다.".to_string())).map_err(|e| std::io::Error::other(format!("기존 앱은 삭제됐지만 새 APK를 설치하지 못했습니다.{}\n\n{e}", if files.is_some() { "" } else { " 원본은 작업 폴더의 original에 있습니다." })))
             }),
         }
     }
@@ -1048,6 +1297,7 @@ impl Rapps {
                 let text = shown.iter().map(|&i| self.apps[i].package.as_str()).collect::<Vec<_>>().join(os::NEW_LINE);
                 self.copy(text, format!("{}개 복사함", shown.len()));
             }
+            self.choose_files |= ui.add_enabled(self.job.is_none(), big(icons::OPEN)).on_hover_text("APK 파일 열기 (창에 끌어다 놓아도 됩니다)").clicked();
             ui.add_space(6.0);
             let sys = self.apps.iter().filter(|a| a.system).count();
             let labels = [format!("전체 {}", self.apps.len()), format!("설치한 앱 {}", self.apps.len() - sys), format!("시스템 {sys}")];
@@ -1229,6 +1479,12 @@ impl Rapps {
                 ui.label(RichText::new(title).size(16.0));
                 ui.add_space(4.0);
                 ui.label(RichText::new(text).color(t.text_weak));
+                if !self.ready() {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("폰 없이 APK 파일만 있으면 이 창에 끌어다 놓으세요.").color(t.text_weak));
+                    ui.add_space(8.0);
+                    self.choose_files |= ui.add_enabled(self.job.is_none(), egui::Button::new("APK 파일 선택...")).clicked();
+                }
             });
             return;
         }
@@ -1456,6 +1712,7 @@ impl Rapps {
         self.ask_dialog();
         self.setup_dialog();
         self.result_dialog();
+        self.drops(ui);
     }
 }
 
@@ -1475,6 +1732,8 @@ impl eframe::App for Rapps {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        // What a bundle was unpacked into goes with it
+        self.work = None;
         crate::clean_up();
     }
 
@@ -1487,6 +1746,16 @@ impl eframe::App for Rapps {
         }
         if let Some(serial) = self.install_on.take() {
             self.install(serial, rfd::FileDialog::new().set_parent(frame));
+        }
+        if std::mem::take(&mut self.choose_files) {
+            let dialog = rfd::FileDialog::new().set_parent(frame).set_title("APK 파일 선택 (나뉜 APK는 모두 함께 선택)").add_filter("APK", &["apk", "apks", "xapk", "apkm", "zip"]);
+            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                if let Some(files) = dialog.pick_files() {
+                    let _ = tx.send(Msg::Given(files));
+                    ctx.request_repaint();
+                }
+            });
         }
         if let Some(what) = self.pick.take() {
             let dialog = rfd::FileDialog::new().set_parent(frame);
@@ -1527,6 +1796,11 @@ fn folder_row(ui: &mut Ui, p: &Project, chosen: bool, t: &theme::Tokens) -> egui
     if r.width() >= 520.0 {
         put(if p.resources { "코드 + 리소스" } else { "코드만 (-r)" }, t.text_weak, 100.0);
         put(if p.built { "컴파일됨" } else { "" }, t.ok, 70.0);
+        if let Some(o) = &p.origin {
+            let from = if o.files { "파일에서" } else { "폰에서" };
+            // Not from the original
+            put(&if o.ours { format!("{from} (rapps 서명)") } else { from.to_string() }, if o.ours { t.warn } else { t.text_weak }, if o.ours { 130.0 } else { 66.0 });
+        }
     }
     let name = theme::cut(ui, &name, ui_font(), t.text, (right - r.left() - 30.0).max(40.0), 1);
     painter.galley(egui::pos2(r.left() + 28.0, r.center().y - name.size().y / 2.0), name, t.text);
@@ -1536,7 +1810,7 @@ fn folder_row(ui: &mut Ui, p: &Project, chosen: bool, t: &theme::Tokens) -> egui
 /// Opens the code in jadx, or else the project's folder.
 fn show_project(p: &Project, jadx: Option<&std::path::Path>) -> std::io::Result<()> {
     match jadx {
-        Some(j) => work::open_jadx(j, &p.whole()?),
+        Some(j) => work::open_jadx(j, &[p.whole()?]),
         None => {
             show_folder(&p.dir);
             Ok(())
@@ -1596,11 +1870,16 @@ mod tests {
         }
 
         fn run(&mut self, events: Vec<Event>, close: bool) {
-            self.time += 0.05;
-            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            let mut input = egui::RawInput { events, ..Default::default() };
             if close {
                 input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
             }
+            self.feed(input);
+        }
+
+        fn feed(&mut self, mut input: egui::RawInput) {
+            self.time += 0.05;
+            (input.screen_rect, input.time) = (Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)), Some(self.time));
             let app = &mut self.app;
             // No renderer here: the drawing output is dropped
             let mut out = self.ctx.run_ui(input, |ui| {
@@ -1732,7 +2011,7 @@ mod tests {
         assert!(!w.commands.contains(&CancelClose), "nothing to wait for");
 
         let cancel = Arc::new(AtomicBool::new(false));
-        w.app.job = Some(Job { text: String::new(), cancel: cancel.clone(), finish: false });
+        w.app.job = Some(Job { text: String::new(), cancel: cancel.clone(), finish: false, of: None });
         for _ in 0..2 {
             w.close();
             assert!(w.commands.contains(&CancelClose), "an impatient second click waits too");
@@ -1747,7 +2026,7 @@ mod tests {
         assert!(!w.commands.contains(&CancelClose), "now it really closes");
 
         // An export that does not stop cannot hold the window forever
-        w.app.job = Some(Job { text: String::new(), cancel, finish: false });
+        w.app.job = Some(Job { text: String::new(), cancel, finish: false, of: None });
         w.app.closing = Instant::now().checked_sub(CLOSE_WAIT);
         w.close();
         assert!(!w.commands.contains(&CancelClose));
@@ -1775,7 +2054,7 @@ mod tests {
         fn with_work(access: Option<work::How>) -> Self {
             let mut w = Win::new(vec2(1100.0, 700.0));
             let app = w.app.apps[3].clone();
-            w.app.work = Some(Work { app, access: Some(Ok(Access { user: 10, how: access })), gone: false, projects: Vec::new(), current: 0, ask: None });
+            w.app.work = Some(Work { app, files: None, ours: None, mark: None, access: Some(Ok(Access { user: 10, how: access })), gone: false, projects: Vec::new(), current: 0, ask: None });
             w.frame(vec![]);
             w
         }
@@ -1815,7 +2094,7 @@ mod tests {
         assert!(ask(&w).is_none(), "Esc closes the question, not the workspace");
         assert!(w.app.job.is_none());
         // While something runs, nothing else can start
-        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false });
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false, of: None });
         w.click("삭제");
         w.click("APK 설치");
         assert!(ask(&w).is_none() && w.app.install_on.is_none());
@@ -1872,14 +2151,14 @@ mod tests {
         let work = |w: &Win| w.app.work.as_ref().map(|w| (w.projects[w.current].name(), w.ask.clone())).unwrap();
         assert_eq!(work(&w).0, "two", "newest first");
         w.click("디컴파일");
-        assert!(matches!(work(&w).1, Some(Ask::Again(p)) if p.name() == "one"), "the one made the same way");
+        assert!(matches!(work(&w).1, Some(Ask::Again(p, false)) if p.name() == "one"), "the one made the same way");
         w.key(egui::Key::Escape);
         w.click("디컴파일 (-r)");
-        assert!(matches!(work(&w).1, Some(Ask::Again(p)) if p.name() == "two"));
+        assert!(matches!(work(&w).1, Some(Ask::Again(p, false)) if p.name() == "two"));
         w.key(egui::Key::Escape);
         assert!(w.app.job.is_none() && w.app.work.is_some());
         // A click chooses, but not under a running task, whose result belongs to the chosen one
-        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false });
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false, of: None });
         w.click("one");
         assert_eq!(work(&w).0, "two");
         w.app.job = None;
@@ -1892,7 +2171,7 @@ mod tests {
         w.app.devices.as_mut().unwrap()[0].state = State::Offline;
         w.app.tx.send(Msg::Worked(Task::BuildInstall, fail())).unwrap();
         w.frame(vec![]);
-        assert_eq!(work(&w).1, Some(Ask::Replace(root.join("one").join("one-mod.apk"))));
+        assert!(matches!(work(&w).1, Some(Ask::Replace(a, f)) if a.package == "com.example.app003" && f == [root.join("one").join("one-mod.apk")]));
         assert!(w.app.job.is_none() && w.app.result.is_none());
         w.app.work.as_mut().unwrap().ask = None;
         w.app.work.as_mut().unwrap().app.system = true;
@@ -1916,6 +2195,200 @@ mod tests {
         };
         assert!(across(1100.0));
         assert!(!across(420.0));
+    }
+
+    #[derive(Debug)]
+    struct Drop(PathBuf);
+
+    impl egui::DroppedFile for Drop {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            unreachable!("only the path is used")
+        }
+    }
+
+    impl Win {
+        /// Drops files one by one, as they arrive from the system, and waits until they are read.
+        fn drop_files(&mut self, files: &[PathBuf]) {
+            for f in files {
+                let input = egui::RawInput { dropped_files: vec![Arc::new(Drop(f.clone()))], ..Default::default() };
+                self.feed(input);
+            }
+            self.frame(vec![]);
+            let start = Instant::now();
+            while self.app.job.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                self.frame(vec![]);
+            }
+            self.frame(vec![]);
+        }
+
+        fn asked(&self) -> Option<Ask> {
+            self.app.work.as_ref().unwrap().ask.clone()
+        }
+    }
+
+    const ICON: &[u8] = include_bytes!("../testdata/icon.apk");
+
+    #[test]
+    fn a_dropped_apk_needs_no_phone() {
+        let dir = export::work_folder().unwrap();
+        let apk = dir.path().join("a.apk");
+        std::fs::write(&apk, ICON).unwrap();
+        for size in [vec2(1100.0, 700.0), vec2(420.0, 900.0)] {
+            let mut w = Win::new(size);
+            w.app.projects = Some(dir.path().join("work"));
+            w.app.tx.send(Msg::Devices(vec![])).unwrap();
+            w.frame(vec![]);
+            assert!(find(&w.shapes, "APK 파일 선택...").is_some());
+            w.drop_files(std::slice::from_ref(&apk));
+            assert!(w.app.result.is_none() && find(&w.shapes, "아이콘 시험").is_some() && find(&w.shapes, "APK 파일").is_some());
+            assert!(find(&w.shapes, "폰을 연결하면 설치할 수 있습니다.").is_some());
+            for gone in ["삭제", "APK 추출", "데이터 폴더 콘솔", "APK 폴더 콘솔"] {
+                assert!(find(&w.shapes, gone).is_none(), "{gone}");
+            }
+            for off in ["APK 설치", "컴파일", "컴파일 후 설치"] {
+                w.click(off);
+                assert!(w.app.job.is_none() && w.app.install_on.is_none(), "{off}");
+            }
+            // Plugging a phone in and out changes nothing about the file
+            let ready = Device { serial: "T".into(), state: State::Ready, model: None };
+            for list in [vec![ready], vec![]] {
+                w.app.tx.send(Msg::Devices(list)).unwrap();
+                w.frame(vec![]);
+                assert!(w.app.work.as_ref().is_some_and(|w| w.files.is_some() && !w.gone));
+            }
+            // Something else dropped: said why, and the open one stays
+            let text = dir.path().join("a.txt");
+            std::fs::write(&text, "no").unwrap();
+            w.drop_files(&[text]);
+            assert!(w.app.result.take().unwrap().is_err() && w.app.work.is_some());
+            w.drop_files(&[apk.clone(), apk.clone()]);
+            assert!(w.app.result.take().unwrap().unwrap_err().contains("두 개"), "both arrived");
+            // Not while something runs
+            w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false, of: None });
+            w.feed(egui::RawInput { dropped_files: vec![Arc::new(Drop(apk.clone()))], ..Default::default() });
+            w.frame(vec![]);
+            assert!(w.app.note.contains("마친 뒤") && w.app.job.as_ref().unwrap().text.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_file_and_the_same_app_on_the_phone() {
+        let dir = export::work_folder().unwrap();
+        let apk = dir.path().join("a.apk");
+        std::fs::write(&apk, ICON).unwrap();
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        w.app.projects = Some(dir.path().join("work"));
+        w.drop_files(std::slice::from_ref(&apk));
+        let app = w.app.work.as_ref().unwrap().app.clone();
+        assert!(find(&w.shapes, "폰에 설치되어 있지 않음").is_some());
+        let id = w.app.load_id.load(Ordering::Relaxed);
+        let on_phone = App { version_code: Some("77".into()), path: "/data/app/x/base.apk".into(), ..app.clone() };
+        let install = |w: &mut Win, system: bool| {
+            w.app.tx.send(Msg::Apps(id, Ok(vec![App { system, ..on_phone.clone() }]))).unwrap();
+            w.frame(vec![]);
+            // No list may be asked for: there is no such phone
+            w.app.loading = false;
+            w.app.devices.as_mut().unwrap()[0].state = State::Offline;
+            w.app.tx.send(Msg::Worked(Task::Install, Some(Err("INSTALL_FAILED_UPDATE_INCOMPATIBLE".into())))).unwrap();
+            w.frame(vec![]);
+            w.app.devices.as_mut().unwrap()[0].state = State::Ready;
+        };
+        install(&mut w, true);
+        assert!(w.asked().is_none() && w.app.result.take().is_some(), "a system app cannot make room");
+        install(&mut w, false);
+        let work = w.app.work.as_ref().unwrap();
+        assert!(work.files.is_some() && work.app == app, "still the file, whatever the phone lists");
+        assert_eq!(w.asked(), Some(Ask::Replace(on_phone.clone(), vec![apk])), "removes the one on the phone");
+        w.frame(vec![]);
+        assert!(find(&w.shapes, "삭제하고 설치").is_some());
+        w.key(egui::Key::Escape);
+        assert!(w.asked().is_none());
+        // A job started for the phone's app has no say here
+        let of = For { serial: Some("S".into()), package: app.package.clone(), files: false };
+        w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false, of: Some(of) });
+        w.app.devices.as_mut().unwrap()[0].state = State::Offline;
+        w.app.tx.send(Msg::Worked(Task::BuildInstall, Some(Err("INSTALL_FAILED_UPDATE_INCOMPATIBLE".into())))).unwrap();
+        w.frame(vec![]);
+        assert!(w.asked().is_none() && w.app.result.take().is_some());
+        w.app.devices.as_mut().unwrap()[0].state = State::Ready;
+        w.click("폰에 설치됨 · 버전 77");
+        let work = w.app.work.as_ref().unwrap();
+        assert!(work.files.is_none() && work.app == on_phone);
+    }
+
+    #[test]
+    fn after_installing_a_file_it_offers_the_app_on_the_phone() {
+        let dir = export::work_folder().unwrap();
+        let apk = dir.path().join("a.apk");
+        std::fs::write(&apk, ICON).unwrap();
+        let mut w = Win::new(vec2(1100.0, 700.0));
+        w.app.projects = Some(dir.path().join("work"));
+        w.drop_files(&[apk]);
+        let app = App { path: "/data/app/x/base.apk".into(), ..w.app.work.as_ref().unwrap().app.clone() };
+        let install = |w: &mut Win, task, result, list: Vec<App>| {
+            w.app.job = Some(Job { text: String::new(), cancel: Arc::default(), finish: false, of: w.app.now() });
+            // No list may be asked for: there is no such phone
+            w.app.devices.as_mut().unwrap()[0].state = State::Offline;
+            w.app.tx.send(Msg::Worked(task, Some(result))).unwrap();
+            w.frame(vec![]);
+            w.app.devices.as_mut().unwrap()[0].state = State::Ready;
+            assert!(w.asked().is_none(), "not before the phone lists it");
+            w.app.tx.send(Msg::Apps(w.app.load_id.load(Ordering::Relaxed), Ok(list))).unwrap();
+            w.frame(vec![]);
+            w.app.result = None;
+            w.asked()
+        };
+        let ok = || Ok("설치했습니다.".to_string());
+        assert_eq!(install(&mut w, Task::Install, Err("no".into()), vec![app.clone()]), None, "failed");
+        assert_eq!(install(&mut w, Task::BuildInstall, ok(), vec![app.clone()]), None, "done again and again while editing");
+        assert_eq!(install(&mut w, Task::Install, ok(), vec![]), None, "not there");
+        assert_eq!(install(&mut w, Task::Install, ok(), vec![app.clone()]), Some(Ask::Go(app.clone())));
+        w.click("아니요");
+        assert!(w.asked().is_none() && w.app.work.as_ref().unwrap().files.is_some());
+        // Asked once for each install
+        w.app.tx.send(Msg::Apps(w.app.load_id.load(Ordering::Relaxed), Ok(vec![app.clone()]))).unwrap();
+        w.frame(vec![]);
+        assert!(w.asked().is_none());
+        assert!(install(&mut w, Task::Install, ok(), vec![app.clone()]).is_some());
+        w.click("예");
+        let work = w.app.work.as_ref().unwrap();
+        assert!(work.files.is_none() && work.app == app);
+    }
+
+    #[test]
+    fn the_original_and_a_changed_app_are_told_apart() {
+        let dir = export::work_folder().unwrap();
+        let make = |name: &str, more: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("project.txt"), format!("com.example.app003\ncom.example.app003-1\nraw\n{more}")).unwrap();
+        };
+        let mut w = Win::with_work(None);
+        w.app.projects = Some(dir.path().to_path_buf());
+        // Decompiling must not start here
+        let seen = |w: &mut Win, ours, mark: &str| {
+            let a = w.app.work.as_ref().unwrap().app.clone();
+            w.app.tx.send(Msg::Seen("S".into(), a.package, a.path, Some(ours), Some(mark.to_string()))).unwrap();
+            w.app.refresh_projects(false);
+            w.click("디컴파일 (-r)");
+            let ask = w.asked();
+            w.key(egui::Key::Escape);
+            ask
+        };
+        make("original", "file\naaa\n\n");
+        assert_eq!(seen(&mut w, true, "bbb"), Some(Ask::Changed(false)), "the same version, but not the same file");
+        assert!(find(&w.shapes, "rapps로 서명됨").is_some() && find(&w.shapes, "파일에서").is_some());
+        make("changed", "phone\nbbb\nrapps\n");
+        assert!(matches!(seen(&mut w, true, "bbb"), Some(Ask::Again(p, true)) if p.name() == "changed"));
+        assert!(find(&w.shapes, "폰에서 (rapps 서명)").is_some());
+        assert!(matches!(seen(&mut w, false, "aaa"), Some(Ask::Again(p, true)) if p.name() == "original"));
+        make("old", "");
+        assert!(matches!(seen(&mut w, true, "ccc"), Some(Ask::Again(p, false)) if p.name() == "old"), "an older version did not note it");
+        assert!(w.app.job.is_none());
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod set {
     pub const SUN: &str = "\u{E706}";
     pub const MOON: &str = "\u{E708}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const OPEN: &str = "\u{E8E5}";
 
     /// From Windows 11, else from Windows 10.
     pub fn font() -> Option<egui::FontData> {
@@ -27,7 +28,7 @@ mod set {
 #[cfg(target_os = "macos")]
 mod set {
     pub use egui_phosphor::regular::{
-        ARROW_CLOCKWISE as REFRESH, ARROW_LEFT as BACK, CHECK, CODE, COPY, DEVICE_MOBILE as PHONE, DOWNLOAD_SIMPLE as DOWNLOAD, EXPORT, FILE_TEXT as FILE, GEAR as SETTINGS, MOON, PACKAGE, SUN, TERMINAL_WINDOW as CONSOLE,
+        ARROW_CLOCKWISE as REFRESH, ARROW_LEFT as BACK, CHECK, CODE, COPY, DEVICE_MOBILE as PHONE, DOWNLOAD_SIMPLE as DOWNLOAD, EXPORT, FILE_TEXT as FILE, FOLDER_OPEN as OPEN, GEAR as SETTINGS, MOON, PACKAGE, SUN, TERMINAL_WINDOW as CONSOLE,
         WRENCH as BUILD,
     };
 

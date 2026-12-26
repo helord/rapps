@@ -23,6 +23,14 @@ USB로 연결한 Android 폰에 설치된 앱(패키지) 목록을 보여주는 
     - **단일 APK 추출**: split APK를 하나로 합쳐 저장. 서명이 바뀌므로 분석용. 원래 APK가 하나인 앱은 원본 그대로 저장
   - **데이터 폴더 콘솔**: 앱의 데이터 폴더에서 `adb shell` 열기. root 권한이 있거나 디버그용 앱이어야 함. 현재 사용자가 0번이면 `/data/data`, 아니면 `/data/user/번호` 아래 폴더
   - **APK 폴더 콘솔**: APK가 있는 폴더(`/data/app` 등)에서 `adb shell` 열기
+- APK 파일만 있을 때는 창에 끌어다 놓거나 위쪽의 파일 열기 버튼으로 고르면 같은 작업창이 열림. 폰 없이도 디컴파일과 컴파일 가능
+  - APK 하나, 나뉜 APK 여러 개(`base.apk` 포함), 여러 APK를 묶은 `.apks`·`.xapk`·`.apkm`을 받음. OBB 같은 추가 데이터는 설치하지 않음
+  - 받은 파일은 고치지 않으며, 디컴파일할 때 작업 폴더의 `original`로 복사해 사용
+  - **APK 설치**는 그 파일을 그대로 설치하고, 끝나면 폰에 설치된 앱의 작업창으로 이동할지 물어봄. **jadx로 보기**는 디컴파일 없이 열기. 폰은 설치할 때만 필요
+  - 폰에 같은 앱이 있으면 "폰에 설치됨"으로 표시하며, 누르면 폰의 앱 작업창으로 이동. 작업 폴더 목록은 함께 쓰고, 파일에서 만들었는지 폰에서 만들었는지 표시
+  - 폰에 서명이 다른 앱이 있으면 삭제하고 설치할지 물어봄
+- rapps로 서명한 앱(수정했거나 합친 앱)은 작업창에 "rapps로 서명됨"으로 표시. 폰에 있는 그런 앱을 디컴파일할 때는 원본이 아니라고 먼저 알림
+- 버전이 같아도 APK의 내용(SHA-256)이 다르면 다른 앱으로 보고 새 작업 폴더를 만듦
 
 ## macOS에서 다른 점
 
@@ -88,7 +96,8 @@ rapps가 만드는 파일은 모두 rapps 폴더 안에 있습니다. **rapps를
 
 - `src`: 고칠 파일. 코드는 `smali`, 리소스는 `resources`(-r이면 `resources.arsc` 그대로)
   - 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 다른 이름으로 저장합니다(Windows는 `alias_7ccb4485`, Mac은 `X6-case1.xml`처럼). 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다. Mac에서는 리소스 이름 자체가 대소문자만 다른 앱을 `-r`로만 다시 컴파일할 수 있으며, 그때는 알려 줍니다.
-- `original`: 폰에 있던 APK 원본
+- `original`: 폰에 있던 APK, 또는 받은 APK 파일의 사본
+- `project.txt`: 앱과 버전, 어디에서 만들었는지, APK의 SHA-256
 - `merged.apk`: split APK를 합친 것(split 앱만)
 - `폴더이름-mod.apk`: 컴파일한 결과
 
@@ -117,13 +126,14 @@ $env:RAPPS_OUT = "결과를 저장할 폴더"
 cargo test phone -- --ignored --nocapture
 ```
 
-설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다. 이름과 아이콘 읽기는 `every_icon`(모든 앱)과 `split_app`(split APK)으로 시험하며, 필요한 값은 `src/art.rs`의 설명에 있습니다. `RAPPS_EDIT`에 `원래글자=바꿀글자`를 적으면 디컴파일한 파일을 고친 뒤 컴파일합니다.
+설치와 삭제까지 시험하려면 `RAPPS_APKS`에 APK 파일을 `;`로 이어 적고 `cargo test round_trip -- --ignored --nocapture`를 실행합니다. 그 앱을 설치했다가 지우므로, 이미 설치된 앱이면 시작하지 않습니다. 폰에서 가져온 것과 파일로 준 것의 디컴파일 결과가 같은지는 `the_same_from_the_phone_and_from_files`(`RAPPS_SERIAL`, `RAPPS_PACKAGE`)로 비교합니다. 이름과 아이콘 읽기는 `every_icon`(모든 앱)과 `split_app`(split APK)으로 시험하며, 필요한 값은 `src/art.rs`의 설명에 있습니다. `RAPPS_EDIT`에 `원래글자=바꿀글자`를 적으면 디컴파일한 파일을 고친 뒤 컴파일합니다.
 
 | 파일 | 내용 |
 |---|---|
 | `src/adb.rs` | adb 서버와 통신: 기기 추적, 앱 목록, 파일 복사 |
 | `src/app.rs` | 화면과 화면 테스트 |
 | `src/export.rs` | APK 추출과 병합(APKEditor 실행) |
+| `src/file.rs` | 받은 APK 파일 읽기: 앱 정보, 묶음 풀기, 내용 비교 |
 | `src/project.rs` | 작업 폴더: 디컴파일과 컴파일(APKEditor 실행) |
 | `src/case.rs` | 대소문자만 다른 파일 이름 구분 |
 | `src/work.rs` | 작업창 기능: 설치, 삭제, 콘솔, jadx 열기 |

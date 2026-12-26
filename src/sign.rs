@@ -2,7 +2,7 @@
 //! first use and kept in %APPDATA%\rapps, so repeated exports of one app can update each other.
 
 use rcgen::{PublicKeyData, SigningKey};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -109,9 +109,9 @@ struct Layout {
     eocd: Vec<u8>,
 }
 
-fn layout(f: &mut File) -> io::Result<Layout> {
+fn layout(f: &mut (impl Read + Seek)) -> io::Result<Layout> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "올바른 APK 파일이 아닙니다.");
-    let len = f.metadata()?.len();
+    let len = f.seek(SeekFrom::End(0))?;
     let tail_len = len.min(22 + 0xFFFF);
     f.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = Vec::new();
@@ -136,6 +136,50 @@ fn layout(f: &mut File) -> io::Result<Layout> {
         }
     }
     Ok(Layout { entries, directory, eocd })
+}
+
+/// The first `n` bytes of `b`, which is left with the rest.
+fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (first, rest) = b.split_at_checked(n)?;
+    *b = rest;
+    Some(first)
+}
+
+/// What stands behind its own length in `b`.
+fn part<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let n = u32::from_le_bytes(take(b, 4)?.try_into().ok()?);
+    take(b, n as usize)
+}
+
+/// The certificate in a signing block (v2).
+fn certificate(mut block: &[u8]) -> Option<&[u8]> {
+    loop {
+        let n = u64::from_le_bytes(take(&mut block, 8)?.try_into().ok()?);
+        let mut pair = take(&mut block, usize::try_from(n).ok()?)?;
+        if take(&mut pair, 4)? != V2_ID.to_le_bytes() {
+            continue;
+        }
+        let mut signer = part(&mut part(&mut pair)?)?;
+        let mut signed = part(&mut signer)?;
+        part(&mut signed)?;
+        return part(&mut part(&mut signed)?);
+    }
+}
+
+/// Whether rapps signed this APK, with the key of this PC or of another one: they all have a
+/// certificate for this name. Such an app was changed or merged.
+pub fn by_rapps(f: &mut (impl Read + Seek)) -> io::Result<bool> {
+    /// commonName = UTF8String "rapps"
+    const NAME: &[u8] = b"\x06\x03\x55\x04\x03\x0c\x05rapps";
+    let l = layout(f)?;
+    let end = u32_at(&l.eocd, 16) as u64;
+    if end < l.entries + 32 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(l.entries + 8))?;
+    let mut block = Vec::new();
+    f.take(end - l.entries - 32).read_to_end(&mut block)?;
+    Ok(certificate(&block).is_some_and(|c| c.windows(NAME.len()).any(|w| w == NAME)))
 }
 
 /// Adds the digest of every 1 MB piece of `r`; returns how many there were.
@@ -204,6 +248,7 @@ pub fn sign(apk: &Path, s: &Signer) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn an_existing_key_is_never_replaced() {

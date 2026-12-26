@@ -31,11 +31,16 @@ pub struct Request {
 impl Request {
     /// File name without extension.
     pub fn stem(&self) -> String {
-        let p = safe_name(&self.package);
-        match &self.version {
-            Some(v) => format!("{p}-{}", safe_name(v)),
-            None => p,
-        }
+        stem(&self.package, self.version.as_deref())
+    }
+}
+
+/// Name for what is made from this version of an app.
+pub fn stem(package: &str, version: Option<&str>) -> String {
+    let p = safe_name(package);
+    match version {
+        Some(v) => format!("{p}-{}", safe_name(v)),
+        None => p,
     }
 }
 
@@ -46,7 +51,7 @@ pub struct Done {
 }
 
 /// Names come from the phone: keep only what is harmless in a file name.
-fn safe_name(s: &str) -> String {
+pub fn safe_name(s: &str) -> String {
     let s: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
     let s = s.trim_matches('.');
     if s.is_empty() { "app".to_string() } else { s.to_string() }

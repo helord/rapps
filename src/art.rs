@@ -677,14 +677,36 @@ fn fetch(serial: &str, path: &str) -> io::Result<(Option<String>, Option<Vec<u8>
             }
         }
     }
-    let (label, icon) = Apk { parts }.look()?;
+    let found = drawn(parts)?;
     if failed.load(Ordering::Relaxed) {
         // Not to be kept as if the app had none
         return Err(other("폰에서 파일을 읽을 수 없습니다."));
     }
+    Ok(found)
+}
+
+fn drawn(parts: Vec<Part>) -> io::Result<(Option<String>, Option<Vec<u8>>)> {
+    let (label, icon) = Apk { parts }.look()?;
     // One plain colour says nothing: part of it could not be drawn
     let seen = |p: &Vec<u8>| p.chunks_exact(4).any(|c| c.iter().zip(p).any(|(a, b)| a.abs_diff(*b) > 24));
     Ok((label, icon.and_then(on_tile).map(Pixmap::take).filter(seen)))
+}
+
+/// Name and icon of an app given as files, each with the name it has on a phone, the base first.
+pub fn of_files<'a>(ctx: &egui::Context, package: &str, files: impl Iterator<Item = (&'a Path, &'a str)>) -> Art {
+    let open = |p: &Path| Part::new(Box::new(io::BufReader::new(std::fs::File::open(p)?)));
+    let parts: Vec<Part> = files.enumerate().filter(|(i, (_, name))| *i == 0 || helps(name)).filter_map(|(_, (p, _))| open(p).ok()).collect();
+    // A damaged APK can still be decompiled
+    let look = std::panic::AssertUnwindSafe(|| if parts.is_empty() { None } else { drawn(parts).ok() });
+    let (label, icon) = std::panic::catch_unwind(look).ok().flatten().unwrap_or_default();
+    let mut art = Art::new(label, icon);
+    art.shrink(ctx, package);
+    art
+}
+
+/// Whether the app on the phone was signed by rapps; only the end of its APK is read.
+pub fn signed_by_rapps(serial: &str, path: &str) -> io::Result<bool> {
+    crate::sign::by_rapps(&mut Remote::open(serial, path, &Arc::default())?)
 }
 
 /// Kept as the name on one line and the icon as PNG.

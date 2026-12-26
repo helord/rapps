@@ -5,6 +5,7 @@ mod app;
 mod art;
 mod case;
 mod export;
+mod file;
 mod icons;
 mod os;
 mod parts;

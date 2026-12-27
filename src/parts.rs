@@ -271,7 +271,8 @@ fn hex(d: ring::digest::Digest) -> String {
 }
 
 /// Adds everything below `dir` to `sum`, always in the same order. Returns the bytes of the files,
-/// and whether there are only plain files and folders.
+/// and whether there are only plain files and folders. A `.DS_Store`, which the Finder of a Mac leaves
+/// in the folders it shows, does not count: APKEditor compiles only the smali files.
 fn read_all(dir: &Path, sum: &mut ring::digest::Context, cancel: &AtomicBool) -> io::Result<(u64, bool)> {
     let mut all = std::fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     all.sort_by_key(|e| e.file_name());
@@ -279,6 +280,9 @@ fn read_all(dir: &Path, sum: &mut ring::digest::Context, cancel: &AtomicBool) ->
     for e in all {
         export::check(cancel)?;
         let (kind, name) = (e.file_type()?, e.file_name());
+        if kind.is_file() && name == ".DS_Store" {
+            continue;
+        }
         let mut add = |what: u8, len: usize| {
             let name = name.as_encoded_bytes();
             sum.update(&[what]);
@@ -695,6 +699,25 @@ mod tests {
         assert_eq!(check("first", 4), ALL);
         assert!(check("nothing changed", 4).is_empty());
         assert!(check("nothing changed, one at a time", 1).is_empty());
+
+        // What the Finder leaves does not count, and an edit next to it still does
+        let finder = [smali.join("classes/.DS_Store"), smali.join("classes3/t/.DS_Store")];
+        finder.iter().for_each(|f| std::fs::write(f, "Bud1").unwrap());
+        assert!(check("Finder files", 4).is_empty());
+        std::fs::write(&finder[1], "Bud1 again").unwrap();
+        assert!(check("Finder files changed", 1).is_empty());
+        put("classes3", "A2", 0x70002);
+        assert_eq!(check("edited next to a Finder file", 4), ["classes3"]);
+        put("classes3", "A2", 0x10002);
+        assert_eq!(check("edited back next to a Finder file", 4), ["classes3"]);
+        finder.iter().for_each(|f| std::fs::remove_file(f).unwrap());
+        assert!(check("Finder files removed", 4).is_empty());
+        // Any other name does
+        let other = smali.join("classes2/t/x.DS_Store");
+        std::fs::write(&other, "Bud1").unwrap();
+        assert_eq!(check("almost a Finder file", 4), ["classes2"]);
+        std::fs::remove_file(&other).unwrap();
+        assert_eq!(check("almost a Finder file removed", 4), ["classes2"]);
 
         // Same length, and the time of the file put back
         let f = smali.join("classes3/t/A2.smali");

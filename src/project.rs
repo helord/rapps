@@ -6,6 +6,7 @@
 //!   merged.apk      the parts as one APK (split apps only)
 //!   src\            smali, resources and manifest: this is what gets edited and compiled
 //!   <folder>-mod.apk  the compiled and signed result
+//!   .rapps-dex\     compiled code of the last time, see [`parts`]
 //!   project.txt     written last, marks a complete folder
 //! ```
 

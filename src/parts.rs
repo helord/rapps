@@ -9,10 +9,10 @@
 
 use crate::{export, os};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// How many at once: more than four gain nothing, and each may take almost 2 GB of memory.
 pub fn jobs() -> usize {
@@ -69,12 +69,18 @@ fn run_all(java: &Path, quick: bool, all: &[(PathBuf, Vec<&str>)], cancel: &Atom
 
 const PARTS: &str = ".rapps-parts";
 
-/// A new one in the folder `dir`, without what a run that was ended by force left there. Links in it are removed, not followed.
-fn parts_folder(dir: &Path) -> io::Result<export::Folder> {
+/// Removes what a run that was ended by force left in the folder `dir`. Links in it are removed, not followed.
+fn clear_parts(dir: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(dir.join(PARTS)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => export::new_folder(dir, PARTS),
+        _ => Ok(()),
     }
+}
+
+/// A new one in the folder `dir`.
+fn parts_folder(dir: &Path) -> io::Result<export::Folder> {
+    clear_parts(dir)?;
+    export::new_folder(dir, PARTS)
 }
 
 /// A virus scanner may still be reading what was just written.
@@ -211,26 +217,208 @@ impl Drop for Links {
     }
 }
 
-/// Compiles `src` in the folder `dir` into the file `to` there.
+/// Compiles `src` in the folder `dir` into the file `to` there. Code that is the same as the last
+/// time is not compiled again, see [`Code`].
 pub fn compile(java: &Path, dir: &Path, to: &str, jobs: usize, cancel: &AtomicBool) -> io::Result<()> {
     const FAIL: &str = "컴파일하지 못했습니다.";
     let src = dir.join("src");
-    // Compiled code that APKEditor would take instead of compiling. An old one could hide an edit
-    // made within the clock's precision, so only what is made here is left to it
+    // Compiled code that APKEditor would take instead of compiling. It goes by the time of the files,
+    // which could hide an edit, so only what is put here is left to it
     let cache = src.join(".cache");
     let clean = || match std::fs::remove_dir_all(&cache) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     };
     clean()?;
-    let r = compile_code(java, dir, &src, &cache, jobs, cancel).and_then(|()| export::apkeditor(java, dir, &["b", "-f", "-i", "src", "-o", to], cancel, FAIL));
+    clear_parts(dir)?;
+    let run = || {
+        let basis = basis(&src);
+        let code = read_code(&src, basis.as_deref(), cancel)?;
+        let kept = dir.join(KEPT);
+        let changed = reuse(&kept, &cache, code.clone())?;
+        if let Some(basis) = &basis {
+            compile_code(java, dir, &cache, basis, changed.clone(), jobs, cancel)?;
+        }
+        #[cfg(test)]
+        tests::meanwhile();
+        export::apkeditor(java, dir, &["b", "-f", "-i", "src", "-o", to], cancel, FAIL)?;
+        keep(&kept, &src, &cache, basis.as_deref(), &code, &changed, cancel)
+    };
+    let r = run();
     let _ = clean();
     r
 }
 
+/// Compiled code of the last time, in the project's folder: `classes2.dex` and so on, each with a
+/// `.txt` that says what it was made from and what is in it.
+const KEPT: &str = ".rapps-dex";
+
+/// One folder of smali files, which becomes one dex file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Code {
+    name: String,
+    size: u64,
+    /// Of the names and the whole content of all files, and of everything else that decides the
+    /// result. Never the time of a file: that does not tell every edit. `None` when it is not clear
+    /// what the result depends on; then it is always compiled.
+    mark: Option<String>,
+    /// Before the first file was read
+    read: SystemTime,
+}
+
+fn hex(d: ring::digest::Digest) -> String {
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Adds everything below `dir` to `sum`, always in the same order. Returns the bytes of the files,
+/// and whether there are only plain files and folders.
+fn read_all(dir: &Path, sum: &mut ring::digest::Context, cancel: &AtomicBool) -> io::Result<(u64, bool)> {
+    let mut all = std::fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    all.sort_by_key(|e| e.file_name());
+    let (mut size, mut plain) = (0, true);
+    for e in all {
+        export::check(cancel)?;
+        let (kind, name) = (e.file_type()?, e.file_name());
+        let mut add = |what: u8, len: usize| {
+            let name = name.as_encoded_bytes();
+            sum.update(&[what]);
+            sum.update(&(name.len() as u64).to_le_bytes());
+            sum.update(name);
+            sum.update(&(len as u64).to_le_bytes());
+        };
+        if kind.is_dir() {
+            add(b'd', 0);
+            let (s, p) = read_all(&e.path(), sum, cancel)?;
+            sum.update(b"e");
+            size += s;
+            plain &= p;
+        } else if kind.is_file() {
+            let d = std::fs::read(e.path())?;
+            add(b'f', d.len());
+            sum.update(&d);
+            size += d.len() as u64;
+        } else {
+            plain = false;
+        }
+    }
+    Ok((size, plain))
+}
+
+fn read_one(src: &Path, name: &str, basis: Option<&[Part]>, cancel: &AtomicBool) -> io::Result<Code> {
+    let read = SystemTime::now();
+    let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
+    // Another version of APKEditor may compile differently
+    sum.update(ring::digest::digest(&ring::digest::SHA256, export::APKEDITOR).as_ref());
+    for d in std::iter::once(name.as_bytes()).chain(basis.into_iter().flatten().flat_map(|(n, d)| [n.as_bytes(), d])) {
+        sum.update(&(d.len() as u64).to_le_bytes());
+        sum.update(d);
+    }
+    let (size, plain) = read_all(&src.join("smali").join(name), &mut sum, cancel)?;
+    Ok(Code { name: name.to_string(), size, mark: (plain && basis.is_some()).then(|| hex(sum.finish())), read })
+}
+
+/// Reads all code, some folders at the same time.
+fn read_code(src: &Path, basis: Option<&[Part]>, cancel: &AtomicBool) -> io::Result<Vec<Code>> {
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(src.join("smali")).into_iter().flatten() {
+        let e = e?;
+        // Anything else is left to APKEditor
+        if let Some(n) = e.file_name().to_str().filter(|n| is_code(n))
+            && e.file_type()?.is_dir()
+        {
+            names.push(n.to_string());
+        }
+    }
+    names.sort();
+    read_these(src, &names, basis, cancel)
+}
+
+fn read_these(src: &Path, names: &[String], basis: Option<&[Part]>, cancel: &AtomicBool) -> io::Result<Vec<Code>> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(n) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+            out.push(read_one(src, n, basis, cancel)?);
+        }
+        Ok(out)
+    };
+    let at_once = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+    let mut all = Vec::new();
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..at_once).map(|_| s.spawn(work)).collect();
+        for r in runs {
+            all.extend(r.join().unwrap_or_else(|_| Err(io::Error::other("코드를 읽지 못했습니다.")))?);
+        }
+        io::Result::Ok(())
+    })?;
+    all.sort_by(|a: &Code, b| a.name.cmp(&b.name));
+    Ok(all)
+}
+
+/// What the `.txt` next to a kept dex file says.
+fn note(mark: &str, dex: &[u8]) -> String {
+    format!("{mark}\n{}\n", hex(ring::digest::digest(&ring::digest::SHA256, dex)))
+}
+
+/// Puts the dex files that are still right into `cache`, and returns the code that has to be compiled.
+fn reuse(kept: &Path, cache: &Path, code: Vec<Code>) -> io::Result<Vec<Code>> {
+    let mut changed = Vec::new();
+    for c in code {
+        let read = |x: &str| std::fs::read(kept.join(format!("{}.{x}", c.name))).ok();
+        let same = c.mark.as_ref().and_then(|m| read("dex").filter(|d| read("txt").is_some_and(|t| t == note(m, d).as_bytes())));
+        let Some(dex) = same else {
+            changed.push(c);
+            continue;
+        };
+        std::fs::create_dir_all(cache)?;
+        let mut f = std::fs::File::create(cache.join(format!("{}.dex", c.name)))?;
+        f.write_all(&dex)?;
+        // APKEditor compiles again what is newer than this: an edit made since the files were read
+        // still counts. The clock of the files may be a little behind.
+        f.set_modified(c.read - Duration::from_secs(2))?;
+    }
+    Ok(changed)
+}
+
+/// Keeps what was compiled for the next time, unless the code was edited meanwhile: then it is not
+/// clear which of the two went into it. Nothing depends on this, so not being able to is no failure.
+fn keep(kept: &Path, src: &Path, cache: &Path, basis: Option<&[Part]>, all: &[Code], changed: &[Code], cancel: &AtomicBool) -> io::Result<()> {
+    // Of code that is gone
+    for e in std::fs::read_dir(kept).into_iter().flatten().flatten() {
+        let stem = e.path().file_stem().map(|n| n.to_string_lossy().into_owned());
+        if !stem.is_some_and(|n| all.iter().any(|c| c.name == n)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let names: Vec<String> = changed.iter().filter(|c| c.mark.is_some()).map(|c| c.name.clone()).collect();
+    let after = match read_these(src, &names, basis, cancel) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        r => r.unwrap_or_default(),
+    };
+    for c in changed {
+        let (dex, txt) = (kept.join(format!("{}.dex", c.name)), kept.join(format!("{}.txt", c.name)));
+        // Without it the dex file counts for nothing
+        let _ = std::fs::remove_file(&txt);
+        let same = after.iter().find(|a| a.name == c.name && a.mark == c.mark).and_then(|a| a.mark.as_ref());
+        let made = std::fs::read(cache.join(format!("{}.dex", c.name)));
+        let stored = match (same, made) {
+            (Some(mark), Ok(d)) => std::fs::create_dir_all(kept).and_then(|()| std::fs::write(&dex, &d)).and_then(|()| std::fs::write(&txt, note(mark, &d))),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        };
+        if stored.is_err() {
+            let _ = std::fs::remove_file(&txt);
+            let _ = std::fs::remove_file(&dex);
+        }
+    }
+    Ok(())
+}
+
+/// A file of a part, and what is in it.
+type Part = (&'static str, Vec<u8>);
+
 /// What a part needs besides its code: the oldest Android version of the app decides the format of
 /// the dex files. `None` when that is not clear.
-fn basis(src: &Path) -> Option<Vec<(&'static str, Vec<u8>)>> {
+fn basis(src: &Path) -> Option<Vec<Part>> {
     const BINARY: &str = "AndroidManifest.xml.bin";
     const TEXT: &str = "AndroidManifest.xml";
     match (std::fs::read(src.join(BINARY)), std::fs::read_to_string(src.join(TEXT))) {
@@ -256,20 +444,12 @@ fn basis(src: &Path) -> Option<Vec<(&'static str, Vec<u8>)>> {
     }
 }
 
-fn compile_code(java: &Path, dir: &Path, src: &Path, cache: &Path, jobs: usize, cancel: &AtomicBool) -> io::Result<()> {
-    let mut code = Vec::new();
-    for e in std::fs::read_dir(src.join("smali")).into_iter().flatten().flatten() {
-        // Anything else is left to APKEditor
-        if let Some(n) = e.file_name().to_str().filter(|n| is_code(n))
-            && e.file_type()?.is_dir()
-        {
-            code.push((n.to_string(), size(&e.path())?));
-        }
-    }
+/// Compiles `code` in parts into `cache`. What is too little to divide is left to APKEditor.
+fn compile_code(java: &Path, dir: &Path, cache: &Path, basis: &[Part], code: Vec<Code>, jobs: usize, cancel: &AtomicBool) -> io::Result<()> {
     if jobs < 2 || code.len() < 2 {
         return Ok(());
     }
-    let Some(basis) = basis(src) else { return Ok(()) };
+    let code = code.into_iter().map(|c| (c.name, c.size)).collect();
     let mode = if basis.len() == 1 { "raw" } else { "xml" };
     let parts = parts_folder(dir)?;
     let mut links = Links(Vec::new());
@@ -278,7 +458,7 @@ fn compile_code(java: &Path, dir: &Path, src: &Path, cache: &Path, jobs: usize, 
         let p = parts.path().join(i.to_string());
         let smali = p.join("src/smali");
         std::fs::create_dir_all(&smali)?;
-        for (name, data) in &basis {
+        for (name, data) in basis {
             let f = p.join("src").join(name);
             std::fs::create_dir_all(f.parent().unwrap())?;
             std::fs::write(f, data)?;
@@ -302,16 +482,6 @@ fn compile_code(java: &Path, dir: &Path, src: &Path, cache: &Path, jobs: usize, 
         }
     }
     Ok(())
-}
-
-/// Of all files in a folder.
-fn size(dir: &Path) -> io::Result<u64> {
-    let mut sum = 0;
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        sum += if e.file_type()?.is_dir() { size(&e.path())? } else { e.metadata()?.len() };
-    }
-    Ok(sum)
 }
 
 #[cfg(test)]
@@ -464,6 +634,150 @@ mod tests {
             assert!(made[0] == made[1], "{mode}");
             assert_eq!(made[0].keys().filter(|p| p.extension() == Some(OsStr::new("smali"))).count(), 15);
         }
+    }
+
+    thread_local! {
+        /// What the user does while `compile` runs, after the code was read
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn meanwhile() {
+        if let Some(f) = MEANWHILE.take() {
+            f();
+        }
+    }
+
+    /// With the real APKEditor: whatever happens to the code or to what was kept, the APK is the same
+    /// as when everything is compiled, and only what changed is compiled.
+    #[test]
+    fn unchanged_code_is_not_compiled_again() {
+        let Some(java) = export::find_java() else {
+            assert!(std::env::var_os("CI").is_none(), "no Java");
+            return;
+        };
+        let (w, go) = (export::work_folder().unwrap(), AtomicBool::new(false));
+        let dir = w.path().join("a & b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/case.apk"), dir.join("in.apk")).unwrap();
+        decompile(&java, &dir, "in.apk", "xml", 1, &go).unwrap();
+        let (smali, kept, manifest) = (dir.join("src/smali"), dir.join(KEPT), dir.join("src/AndroidManifest.xml"));
+        let class = |name: &str, n: u32| format!(".class public Lt/{name};\n.super Ljava/lang/Object;\n\n.method public static a()I\n    .registers 1\n    const v0, {n:#010x}\n    return v0\n.end method\n");
+        let put = |dex: &str, name: &str, n: u32| {
+            std::fs::create_dir_all(smali.join(dex).join("t")).unwrap();
+            std::fs::write(smali.join(dex).join(format!("t/{name}.smali")), class(name, n)).unwrap();
+        };
+        for (i, d) in ["classes", "classes2", "classes3", "classes4"].iter().enumerate() {
+            put(d, &format!("A{i}"), 0x10000 + i as u32);
+            put(d, &format!("B{i}"), 0x20000 + i as u32);
+        }
+        // When each kept file was made
+        let times = || std::fs::read_dir(&kept).into_iter().flatten().flatten().filter(|e| e.path().extension() == Some(OsStr::new("dex"))).map(|e| (e.path().file_stem().unwrap().to_str().unwrap().to_string(), e.metadata().unwrap().modified().unwrap())).collect::<BTreeMap<_, _>>();
+        // Compiles with what is kept and then without; returns what the first compiled
+        let check = |what: &str, jobs: usize| {
+            let before = times();
+            let own = files(&dir.join("src"));
+            compile(&java, &dir, "now.apk", jobs, &go).unwrap();
+            let after = times();
+            assert!(own == files(&dir.join("src")) && !dir.join("src/.cache").exists(), "{what}");
+            let aside = dir.join("aside");
+            if kept.exists() {
+                std::fs::rename(&kept, &aside).unwrap();
+            }
+            compile(&java, &dir, "all.apk", 1, &go).unwrap();
+            let _ = std::fs::remove_dir_all(&kept);
+            if aside.exists() {
+                std::fs::rename(&aside, &kept).unwrap();
+            }
+            assert!(std::fs::read(dir.join("now.apk")).unwrap() == std::fs::read(dir.join("all.apk")).unwrap(), "{what}");
+            after.into_iter().filter(|(n, t)| before.get(n) != Some(t)).map(|(n, _)| n).collect::<Vec<_>>()
+        };
+        const ALL: [&str; 4] = ["classes", "classes2", "classes3", "classes4"];
+        assert_eq!(check("first", 4), ALL);
+        assert!(check("nothing changed", 4).is_empty());
+        assert!(check("nothing changed, one at a time", 1).is_empty());
+
+        // Same length, and the time of the file put back
+        let f = smali.join("classes3/t/A2.smali");
+        let time = std::fs::metadata(&f).unwrap().modified().unwrap();
+        put("classes3", "A2", 0x30002);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
+        assert_eq!(check("edited", 4), ["classes3"]);
+        put("classes3", "A2", 0x10002);
+        assert_eq!(check("edited back", 4), ["classes3"]);
+        // A file that looks newer than anything
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(SystemTime::now() + Duration::from_secs(86400)).unwrap();
+        check("from the future", 4);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
+
+        put("classes2", "New", 7);
+        assert_eq!(check("added", 4), ["classes2"]);
+        std::fs::remove_file(smali.join("classes2/t/New.smali")).unwrap();
+        assert_eq!(check("removed", 4), ["classes2"]);
+        std::fs::rename(smali.join("classes/t/B0.smali"), smali.join("classes4/t/B0.smali")).unwrap();
+        assert_eq!(check("moved to another dex", 4), ["classes", "classes4"]);
+        put("classes5", "C", 9);
+        assert_eq!(check("a new dex", 4), ["classes5"]);
+        std::fs::remove_dir_all(smali.join("classes5")).unwrap();
+        assert!(check("a dex removed", 4).is_empty() && !kept.join("classes5.dex").exists() && !kept.join("classes5.txt").exists());
+        // Two folders change places
+        let of = |n: &str| smali.join(n);
+        std::fs::rename(of("classes2"), of("x")).unwrap();
+        std::fs::rename(of("classes3"), of("classes2")).unwrap();
+        std::fs::rename(of("x"), of("classes3")).unwrap();
+        assert_eq!(check("swapped", 4), ["classes2", "classes3"]);
+
+        // The oldest Android version decides the format of all code; other settings do not
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let at = text.find("minSdkVersion=\"").unwrap() + 15;
+        let end = at + text[at..].find('"').unwrap();
+        std::fs::write(&manifest, format!("{}35{}", &text[..at], &text[end..])).unwrap();
+        assert_eq!(check("minSdkVersion", 4), ALL);
+        std::fs::write(&manifest, &text).unwrap();
+        assert_eq!(check("minSdkVersion back", 1), ALL);
+        std::fs::write(&manifest, text.replacen("<application", "<uses-permission android:name=\"a.b.C\" />\n  <application", 1)).unwrap();
+        assert!(check("a permission", 4).is_empty());
+        std::fs::write(&manifest, &text).unwrap();
+
+        // What is kept is damaged, or not what it claims to be
+        std::fs::write(kept.join("classes.dex"), b"dex\n035\0").unwrap();
+        std::fs::copy(kept.join("classes3.dex"), kept.join("classes2.dex")).unwrap();
+        std::fs::write(kept.join("classes3.txt"), "").unwrap();
+        std::fs::remove_file(kept.join("classes4.txt")).unwrap();
+        assert_eq!(check("damaged", 4), ALL);
+        std::fs::remove_dir_all(&kept).unwrap();
+        std::fs::write(&kept, "in the way").unwrap();
+        compile(&java, &dir, "now.apk", 4, &go).unwrap();
+        assert!(std::fs::read(dir.join("now.apk")).unwrap() == std::fs::read(dir.join("all.apk")).unwrap(), "nothing can be kept");
+        std::fs::remove_file(&kept).unwrap();
+        check("kept again", 4);
+
+        // An edit while it runs goes into this APK, and is not mixed up with the code before it
+        let (g, first) = (of("classes3/t/A1.smali"), class("A1", 0x50001));
+        assert!(g.is_file());
+        MEANWHILE.set(Some(Box::new(move || std::fs::write(&g, first).unwrap())));
+        compile(&java, &dir, "during.apk", 4, &go).unwrap();
+        assert!(MEANWHILE.take().is_none());
+        compile(&java, &dir, "now.apk", 4, &go).unwrap();
+        assert!(std::fs::read(dir.join("during.apk")).unwrap() == std::fs::read(dir.join("now.apk")).unwrap());
+        check("after an edit while it ran", 4);
+        put("classes3", "A1", 0x10001);
+        check("and back", 4);
+        // Also when that folder was compiled in the same run
+        put("classes3", "B1", 0x60001);
+        let (g, second) = (of("classes3/t/A1.smali"), class("A1", 0x40001));
+        MEANWHILE.set(Some(Box::new(move || std::fs::write(&g, second).unwrap())));
+        compile(&java, &dir, "during.apk", 4, &go).unwrap();
+        assert!(!kept.join("classes3.txt").exists() && !kept.join("classes3.dex").exists(), "not clear what is in it");
+        check("after two edits", 4);
+
+        // A mistake is still found, and what was kept before stays right
+        put("classes", "A0", 1);
+        let bad = of("classes2/t/A2.smali");
+        let good = std::fs::read(&bad).unwrap();
+        std::fs::write(&bad, "nonsense").unwrap();
+        assert!(compile(&java, &dir, "bad.apk", 4, &go).unwrap_err().to_string().contains("A2.smali") && !dir.join("bad.apk").exists());
+        std::fs::write(&bad, good).unwrap();
+        assert_eq!(check("mended", 4), ["classes"]);
     }
 
     thread_local! {

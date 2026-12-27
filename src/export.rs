@@ -9,9 +9,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-static APKEDITOR: &[u8] = include_bytes!("../assets/APKEditor-1.4.9.jar");
+pub static APKEDITOR: &[u8] = include_bytes!("../assets/APKEditor-1.4.9.jar");
 /// Classes that name the smali files faster on Windows, see assets/names
 static NAMES: &[u8] = include_bytes!("../assets/APKEditor-1.4.9-names.jar");
+/// A class that writes the resource table in one go, see assets/names
+static WRITE: &[u8] = include_bytes!("../assets/APKEditor-1.4.9-write.jar");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -215,22 +217,24 @@ pub fn apkeditor(java: &Path, dir: &Path, args: &[&str], cancel: &AtomicBool, fa
 
 /// The same, with `quick` naming the smali files the faster way. That is only for Windows.
 pub fn run_apkeditor(java: &Path, dir: &Path, quick: bool, args: &[&str], cancel: &AtomicBool, fail: &str) -> io::Result<()> {
-    let (jar, names, log) = (dir.join("apkeditor.jar"), dir.join("names.jar"), dir.join("log.txt"));
+    let (jar, names, write, log) = (dir.join("apkeditor.jar"), dir.join("names.jar"), dir.join("write.jar"), dir.join("log.txt"));
     let run = || {
         std::fs::write(&jar, APKEDITOR)?;
+        std::fs::write(&write, WRITE)?;
         let mut c = Command::new(java);
         c.arg("-XX:-UsePerfData");
+        // Of two classes with the same name Java takes the first
+        let mut jars = vec!["write.jar", "apkeditor.jar"];
         if quick {
             std::fs::write(&names, NAMES)?;
-            // Of two classes with the same name Java takes the first
-            c.args(["-cp", "names.jar;apkeditor.jar", "com.reandroid.apkeditor.Main"]);
-        } else {
-            c.args(["-jar", "apkeditor.jar"]);
+            jars.insert(0, "names.jar");
         }
+        c.args(["-cp", &jars.join(if cfg!(windows) { ";" } else { ":" }), "com.reandroid.apkeditor.Main"]);
         run_logged(c.args(args).current_dir(dir), &log, cancel)
     };
     let r = run();
     let _ = std::fs::remove_file(&jar);
+    let _ = std::fs::remove_file(&write);
     if quick {
         let _ = std::fs::remove_file(&names);
     }

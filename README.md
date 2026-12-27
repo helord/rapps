@@ -96,6 +96,9 @@ APK 파일을 창에 끌어다 놓거나 위쪽의 파일 열기 버튼으로 �
 | `merged.apk` | split APK를 합친 것(split 앱만) |
 | `폴더이름-mod.apk` | 컴파일한 결과 |
 | `project.txt` | 앱과 버전, 어디에서 만들었는지, APK의 SHA-256 |
+| `.rapps-dex` | 지난번에 컴파일한 코드. 지워도 되며, 지우면 다음 컴파일이 느려질 뿐입니다 |
+
+다시 컴파일할 때는 코드 폴더(`classes`, `classes2` 등)마다 내용 전체를 지난번과 비교해, 달라진 폴더만 컴파일하고 나머지는 `.rapps-dex`의 것을 씁니다. 결과는 전부 컴파일한 것과 같습니다.
 
 이름의 대소문자만 다른 파일(`res/x6.xml`과 `res/X6.xml`)은 Windows와 Mac에서 한 폴더에 둘 수 없어 다른 이름으로 저장합니다(Windows는 `alias_7ccb4485`, Mac은 `X6-case1.xml`처럼). 원래 이름은 `path-map.json`에 있으며 컴파일할 때 되돌립니다.
 
@@ -241,4 +244,4 @@ cargo test phone -- --ignored --nocapture
 
 배포할 때는 라이선스 파일을 함께 넣어 주세요. `bundle.ps1`과 `bundle.sh`는 알아서 넣습니다.
 
-Windows에서는 smali 파일의 이름을 더 빨리 정하도록 고친 APKEditor 클래스 세 개를 함께 씁니다. 무엇을 고쳤는지는 [assets/names](assets/names)에 있으며, 원본 jar는 그대로입니다. APKEditor를 올리면 `assets/names/make.py`를 다시 실행하세요.
+Windows에서는 smali 파일의 이름을 더 빨리 정하도록 고친 APKEditor 클래스 세 개를 함께 씁니다. 무엇을 고쳤는지는 [assets/names](assets/names)에 있으며, 원본 jar는 그대로입니다. 리소스 표를 한 번에 모아 쓰는 클래스 하나는 Windows와 Mac 모두에서 씁니다. APKEditor를 올리면 `assets/names/make.py`를 다시 실행하세요.

@@ -1,11 +1,18 @@
 """Makes ../APKEditor-1.4.9-names.jar: three classes of APKEditor that call QuickName.of(File)
-instead of File.getCanonicalFile(), and nothing else changed. Needs Python 3 and a JDK (javac).
-Run it again when APKEditor is updated; it stops when the classes do not look as expected."""
-import pathlib, struct, subprocess, tempfile, zipfile
+instead of File.getCanonicalFile(), and nothing else changed. Also ../APKEditor-1.4.9-write.jar
+from BlockInputSource.java. Needs Python 3 and a JDK (javac). Run it again when APKEditor is
+updated; it stops when the classes do not look as expected."""
+import hashlib, pathlib, struct, subprocess, tempfile, zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 PACKAGE = "com/reandroid/dex/smali/"
 CALLS = {"DirectoryEntry": 2, "FileEntry": 1, "FileSystemEntry": 1}
+BLOCK = "com/reandroid/archive/BlockInputSource"
+# Of the class that BlockInputSource.java was made from: when it is another one, compare them first
+BLOCK_SHA256 = "d1800d4a9433e57045e78e7a91725667d73e28f85b1466253e9232abed8cc87a"
+WRITE_NOTICE = """BlockInputSource is from APKEditor 1.4.9 (https://github.com/REAndroid/APKEditor, Apache License 2.0),
+changed by rapps: what is stored uncompressed is collected before it is written.
+"""
 NOTICE = """These classes are from APKEditor 1.4.9 (https://github.com/REAndroid/APKEditor, Apache License 2.0),
 changed by rapps: they call QuickName.of(File) instead of File.getCanonicalFile().
 QuickName is part of rapps.
@@ -48,6 +55,10 @@ with tempfile.TemporaryDirectory() as t, zipfile.ZipFile(HERE.parent / "APKEdito
     for name, calls in CALLS.items():
         path = f"{PACKAGE}SmaliFileNameFactory${name}.class"
         files[path] = patch(jar.read(path), calls)
-with zipfile.ZipFile(HERE.parent / "APKEditor-1.4.9-names.jar", "w", zipfile.ZIP_DEFLATED) as out:
-    for path, data in files.items():
-        out.writestr(zipfile.ZipInfo(path, (1980, 1, 1, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
+    assert hashlib.sha256(jar.read(BLOCK + ".class")).hexdigest() == BLOCK_SHA256
+    subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-cp", str(HERE.parent / "APKEditor-1.4.9.jar"), "-d", t, str(HERE / "BlockInputSource.java")], check=True)
+    write = {"NOTICE-write.txt": WRITE_NOTICE.encode(), BLOCK + ".class": (pathlib.Path(t) / (BLOCK + ".class")).read_bytes()}
+for name, all in ("names", files), ("write", write):
+    with zipfile.ZipFile(HERE.parent / f"APKEditor-1.4.9-{name}.jar", "w", zipfile.ZIP_DEFLATED) as out:
+        for path, data in all.items():
+            out.writestr(zipfile.ZipInfo(path, (1980, 1, 1, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
